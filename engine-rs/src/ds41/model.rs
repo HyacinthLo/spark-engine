@@ -954,8 +954,8 @@ pub struct DecodeGraph {
     mg: Option<MidGraph>,
     cg: Option<CacheGraph>,
     pos: Tensor, h0: Tensor, rows: HashMap<usize, Tensor>,
-    s1: Vec<crate::tp::graph::Owned>, s3: Vec<crate::tp::graph::Owned>,
-    fin_x: crate::tp::graph::Owned, fin_head: crate::tp::graph::Owned,
+    s1: Vec<Option<crate::tp::graph::Owned>>, s3: Vec<crate::tp::graph::Owned>,
+    fin_x: Option<crate::tp::graph::Owned>, fin_head: crate::tp::graph::Owned,
     mid: Vec<[Tensor; 4]>,   // S1 outputs read by the middle: x, qr, q, kv
     obuf: Vec<Tensor>,
     obuf_q8: Vec<Option<(Tensor, Tensor)>>,
@@ -2386,7 +2386,7 @@ impl Model {
                 mg.fence[cur].record();
                 mg.calls.set(mg.calls.get() + 1);
                 if !hs.is_empty() { for i in 0..self.layers.len() { rows_dbg(i, &mid[i], &obuf[i], &hs[i]); } }
-                prof("graph.fin_x", || g.fin_x.replay());
+                if let Some(fx) = &g.fin_x { prof("graph.fin_x", || fx.replay()); }
                 let skip = skip_head();
                 if !skip { prof("graph.fin", || g.fin_head.replay()); }
                 if !skip && debug_rows() { ROWS_DBG.with(|d| d.borrow_mut().push(("logits".into(), self.logits_full(&g.logits).narrow(0, 0, 1).to_device(Device::Cpu)))); }
@@ -2471,14 +2471,14 @@ impl Model {
             } else {
                 for (i, layer) in self.layers.iter().enumerate() {
                     if jit { upload(layer.id, &mut g.rows); }
-                    prof("graph.s1", || g.s1[i].replay());
+                    if let Some(g1) = &g.s1[i] { prof("graph.s1", || g1.replay()); }
                     if let Some((oq, os)) = &g.obuf_q8[i] { let _ = run_mid_q8(layer, &g.mid[i], &g.pos, Some((oq, os)), &mut sh, seqs); }
                     else { let _ = run_mid(layer, &g.mid[i], &g.pos, Some(&g.obuf[i]), &mut sh, seqs); }
                     prof("graph.s3", || g.s3[i].replay());
                     if !g.hs.is_empty() { rows_dbg(i, &g.mid[i], &g.obuf[i], &g.hs[i]); }
                 }
             }
-            prof("graph.fin_x", || g.fin_x.replay());
+            if let Some(fx) = &g.fin_x { prof("graph.fin_x", || fx.replay()); }
             let skip = skip_head();
             if !skip { prof("graph.fin", || g.fin_head.replay()); }
             if !skip && debug_rows() { ROWS_DBG.with(|d| d.borrow_mut().push(("logits".into(), self.logits_full(&g.logits).narrow(0, 0, 1).to_device(Device::Cpu)))); }
@@ -2628,15 +2628,26 @@ impl Model {
                 pre_mix = f_pre;
                 if debug_rows() { keep.extend([h.shallow_clone(), pre_mix.shallow_clone()]); }
             }
-            close(&mut segs, seg_layers.last().unwrap(), host, &mid, seqs);
-            if !hs.is_empty() { for i in 0..mid.len() { rows_dbg(i, &mid[i], &obuf[i], &hs[i]); } }
-            begin_pool(super::mem::GRAPH_POOL).expect("capture begin");
-            let fin_pre = match next_x_pre.take() { Some(p) => p, None => Self::hc_pre(&h, &pre_mix) };
-            let x = crate::ablate::clamp_final(rmsn(&fin_pre, &self.norm, c.norm_eps));
-            let hid = (!hid_parts.is_empty()).then(|| Tensor::cat(&hid_parts, 1));
-            end().expect("capture end");
-            let fin_x = Owned::take();
-            fin_x.replay();
+            // Merge fin_x directly into MidGraph's final segment when !debug_rows() to eliminate the
+            // inter-graph launch gap and one cudaGraphExec_t handle per MidGraph (0-ULP exact).
+            let (x, hid, fin_x) = if !debug_rows() {
+                let fin_pre = match next_x_pre.take() { Some(p) => p, None => Self::hc_pre(&h, &pre_mix) };
+                let x = crate::ablate::clamp_final(rmsn(&fin_pre, &self.norm, c.norm_eps));
+                let hid = (!hid_parts.is_empty()).then(|| Tensor::cat(&hid_parts, 1));
+                close(&mut segs, seg_layers.last().unwrap(), host, &mid, seqs);
+                (x, hid, None)
+            } else {
+                close(&mut segs, seg_layers.last().unwrap(), host, &mid, seqs);
+                if !hs.is_empty() { for i in 0..mid.len() { rows_dbg(i, &mid[i], &obuf[i], &hs[i]); } }
+                begin_pool(super::mem::GRAPH_POOL).expect("capture begin");
+                let fin_pre = match next_x_pre.take() { Some(p) => p, None => Self::hc_pre(&h, &pre_mix) };
+                let x = crate::ablate::clamp_final(rmsn(&fin_pre, &self.norm, c.norm_eps));
+                let hid = (!hid_parts.is_empty()).then(|| Tensor::cat(&hid_parts, 1));
+                end().expect("capture end");
+                let fx = Owned::take();
+                fx.replay();
+                (x, hid, Some(fx))
+            };
             begin_pool(super::mem::GRAPH_POOL).expect("capture begin");
             let logits = self.logits_local(&x);
             end().expect("capture end");
@@ -2688,6 +2699,12 @@ impl Model {
             keep.extend([sh2.shallow_clone(), sh2p.shallow_clone(), sh3a.shallow_clone(), sh3b.shallow_clone(), sh3p.shallow_clone()]);
         }
         let n_idx = (total * c.n_active) as usize;
+        // On eager-middle paths without expert cache (e.g. TP3 c4/c8 where total > mid_graph_max()),
+        // merge s3[i] + s1[i+1] (for non-JIT-Engram layers) and s3[L-1] + fin_x into one CUDA Graph:
+        // cuts 81 graph executions to 41, removes inter-graph idle gaps, and frees ~90 MiB/rank of graph handles.
+        let merge_s3_s1 = self.expert_cache.is_none() && !dbg;
+        let jit = engram_jit_on();
+        let mut cap_open = false;
         for (i, layer) in self.layers.iter().enumerate() {
             let l = layer.id;
             let has_ec = self.expert_cache.is_some();
@@ -2701,7 +2718,7 @@ impl Model {
             let p2_h = (has_ec && pf_s2).then(|| super::kern::HostBuf::new(n_idx * 8));
             let p2w_h = (has_ec && pf_s2).then(|| super::kern::HostBuf::new(n_idx * 4));
             let ev_s1 = (has_ec && pf_s2).then(super::kern::Event::new);
-            begin_pool(super::mem::GRAPH_POOL).expect("capture begin");
+            if !cap_open { begin_pool(super::mem::GRAPH_POOL).expect("capture begin"); }
             let hh = match (&layer.engram, rows.get(&l)) { (Some(en), Some(r)) => self.engram(en, &h, r), _ => h.shallow_clone() };
             if want_hid && c.dspark_targets.contains(&l) { hid_parts.push(hh.mean_dim([1].as_slice(), false, Kind::BFloat16)); }
             // the attention input reads the previous mixes (pre_mix); this sublayer's mixes are first read by its hc_post
@@ -2876,11 +2893,15 @@ impl Model {
             let g1 = Owned::take();
             g1.replay();
             if pf_s2 { if let Some(ev) = ev_s1.as_ref() { ev.record(); } }
-            if self.expert_cache.is_some() {
+            if cap_open {
+                s3.push(g1);
+                s1.push(None);
+                cap_open = false;
+            } else if self.expert_cache.is_some() {
                 s1_eager.push(Some(g1));
                 s13a.push(None);
             } else {
-                s1.push(g1);
+                s1.push(Some(g1));
             }
             let (o, oq8_opt) = if direct_q8 {
                 let (oq, os) = if dbg {
@@ -3037,12 +3058,20 @@ impl Model {
                 } else {
                     (Self::hc_post(&m, &h2, &f_post, &f_comb), None)
                 };
-                end().expect("capture end");
-                let g3 = Owned::take();
-                g3.replay();
+                let keep_open = merge_s3_s1 && (
+                    i + 1 == self.layers.len()
+                    || !(jit && engram_layers.contains(&self.layers[i + 1].id))
+                );
+                if keep_open {
+                    cap_open = true;
+                } else {
+                    end().expect("capture end");
+                    let g3 = Owned::take();
+                    g3.replay();
+                    s3.push(g3);
+                }
                 if dbg { if let Some(hp) = &h3_pre { keep.push(hp.shallow_clone()); } }
                 next_x_pre = h3_pre;
-                s3.push(g3);
                 (y, h2, f_pre, f_post, f_comb, x2, m, h3)
             };
             if dbg {
@@ -3063,13 +3092,19 @@ impl Model {
             s13a, s1_eager, s3a, s3_sh, s3b, idx_hosts, wts_hosts, pred_hosts, pred_w_hosts, pred_l2_hosts, pred_l2_w_hosts, pred2_hosts, pred2_w_hosts, vsplit_t, vsplit_pre, evs, evs_s1,
             mg_desc, mg_host, mg_fence, mg_calls: std::cell::Cell::new(1), mg_rings_at, mg_slot, total_rows: total, topk: c.n_active,
         });
-        begin_pool(super::mem::GRAPH_POOL).expect("capture begin");
+        if !cap_open { begin_pool(super::mem::GRAPH_POOL).expect("capture begin"); }
         let fin_pre = match next_x_pre.take() { Some(p) => p, None => Self::hc_pre(&h, &pre_mix) };
         let x = crate::ablate::clamp_final(rmsn(&fin_pre, &self.norm, c.norm_eps));
         let hid = (!hid_parts.is_empty()).then(|| Tensor::cat(&hid_parts, 1));
         end().expect("capture end");
-        let fin_x = Owned::take();
-        fin_x.replay();
+        let g_fin = Owned::take();
+        g_fin.replay();
+        let fin_x = if cap_open {
+            s3.push(g_fin);
+            None
+        } else {
+            Some(g_fin)
+        };
         begin_pool(super::mem::GRAPH_POOL).expect("capture begin");
         let logits = self.logits_local(&x);
         end().expect("capture end");
@@ -3279,7 +3314,7 @@ impl Model {
                     }
                     mg.fence[cur].record();
                     mg.calls.set(mg.calls.get() + 1);
-                    prof("graph.fin_x", || g.fin_x.replay());
+                    if let Some(fx) = &g.fin_x { prof("graph.fin_x", || fx.replay()); }
                     if !skip_head() { prof("graph.fin", || g.fin_head.replay()); }
                 } else if g.cg.is_some() {
                     let DecodeGraph { cg, rows, mid, pos, obuf, obuf_q8, .. } = &mut *g;
@@ -3353,17 +3388,17 @@ impl Model {
                         fence[cur].record();
                         cg.mg_calls.set(cg.mg_calls.get() + 1);
                     }
-                    prof("graph.fin_x", || g.fin_x.replay());
+                    if let Some(fx) = &g.fin_x { prof("graph.fin_x", || fx.replay()); }
                     if !skip_head() { prof("graph.fin", || g.fin_head.replay()); }
                 } else {
                     for (i, layer) in self.layers.iter().enumerate() {
                         if jit { upload(layer.id, &mut g.rows); }
-                        prof("graph.s1", || g.s1[i].replay());
+                        if let Some(g1) = &g.s1[i] { prof("graph.s1", || g1.replay()); }
                         if let Some((oq, os)) = &g.obuf_q8[i] { run_mid_tree_q8(layer, &g.mid[i], &g.pos, (oq, os), &mut sh, seqs, &mut tstates); }
                         else { let _ = run_mid_tree(layer, &g.mid[i], &g.pos, Some(&g.obuf[i]), &mut sh, seqs, &mut tstates); }
                         prof("graph.s3", || g.s3[i].replay());
                     }
-                    prof("graph.fin_x", || g.fin_x.replay());
+                    if let Some(fx) = &g.fin_x { prof("graph.fin_x", || fx.replay()); }
                     if !skip_head() { prof("graph.fin", || g.fin_head.replay()); }
                 }
                 for b in 0..seqs.len() {
