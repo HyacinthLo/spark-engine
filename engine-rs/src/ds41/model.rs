@@ -161,7 +161,11 @@ fn sp_ag(x: &Tensor, t: i64) -> Tensor {
 pub(super) fn sp_ag_pub(x: &Tensor, t: i64) -> Tensor { sp_ag(x, t) }
 /// A sequence-parallel collective in flight on the communication stream (comm mode): `finish` makes the current
 /// stream wait and returns the result (sp_rs / sp_ag's); the input is kept alive until then.
-struct SpPending { out: Tensor, _input: Vec<Tensor>, handle: i32 }
+enum SpOut {
+    Single(Tensor),
+    Dmr3([*const std::ffi::c_void; 3]),
+}
+struct SpPending { out: Tensor, dmr: Option<[*const std::ffi::c_void; 3]>, _input: Vec<Tensor>, handle: i32 }
 impl SpPending {
     fn rs(y: Tensor, l: i64) -> SpPending {
         extern "C" { fn rs_sp_reduce_scatter(i: *const std::ffi::c_void, o: *mut std::ffi::c_void, blk_f: i64, n_valid: i64, async_: i32) -> i32;
@@ -173,7 +177,7 @@ impl SpPending {
         let handle = unsafe { if b16 { rs_sp_reduce_scatter_b16(y.data_ptr(), out.data_ptr(), l * n, y.numel() as i64, 1) }
                               else { rs_sp_reduce_scatter(y.data_ptr(), out.data_ptr(), l * n, y.numel() as i64, 1) } };
         assert!(handle >= 0, "rs_sp_reduce_scatter async");
-        SpPending { out, _input: vec![y], handle }
+        SpPending { out, dmr: None, _input: vec![y], handle }
     }
     /// `rs` of rows [a, a + n) of a routed-expert call's combine (kern::MoeRows with its add, the whole call's [R, 5120]),
     /// computed in the reduce-scatter's send (bitwise mr.combine then rs; no FP32 rows written and read back)
@@ -189,7 +193,33 @@ impl SpPending {
         let handle = unsafe { rs_sp_reduce_scatter_comb(pout, flags, pairmap.add((a * topk) as usize), add_ptr, topk as i32, 5120,
                                                         out.data_ptr(), l * 5120, n * 5120, 1) };
         assert!(handle >= 0, "rs_sp_reduce_scatter_comb async");
-        SpPending { out, _input: vec![mr.ws(), add.shallow_clone()], handle }
+        SpPending { out, dmr: None, _input: vec![mr.ws(), add.shallow_clone()], handle }
+    }
+    /// Direct-MR zero-copy routed-expert combine + RDMA WRITE directly into peers' `recv_mr[rank][dst_row_off..]`
+    /// (eliminates 1 MiB slot bounces and all `arn_rows_finish_bf16r` kernels; consumed by `hc_post_pre_part_swz3`).
+    fn rs_comb_dmr(mr: &super::kern::MoeRows, add: &Tensor, a: i64, n: i64, l: i64, dst_row_off: i64, ctas_hint: i32) -> Option<SpPending> {
+        extern "C" {
+            fn rs_sp_dmr_ready() -> i32;
+            fn rs_sp_reduce_scatter_comb_dmr(
+                pout: *const std::ffi::c_void, pair_b16: i32, pairmap: *const i32, add: *const std::ffi::c_void,
+                topk: i32, hcols: i32, n_valid_rows: i64, l_rows: i64, dst_row_off: i64, ctas_hint: i32,
+                out_ptrs: *mut *const std::ffi::c_void,
+            ) -> i32;
+        }
+        if unsafe { rs_sp_dmr_ready() } == 0 { return None; }
+        let (pout, pairmap, topk, b16) = mr.ptrs();
+        let add_b16 = add.kind() == Kind::BFloat16;
+        if !b16 || !add_b16 || !add.is_contiguous() || add.size()[1] != 5120 { return None; }
+        let mut out_ptrs = [std::ptr::null::<std::ffi::c_void>(); 3];
+        let add_ptr = unsafe { (add.data_ptr() as *const u16).add((a * 5120) as usize) as *const std::ffi::c_void };
+        let handle = unsafe {
+            rs_sp_reduce_scatter_comb_dmr(
+                pout, 3, pairmap.add((a * topk) as usize), add_ptr, topk as i32, 5120,
+                n, l, dst_row_off, ctas_hint, out_ptrs.as_mut_ptr(),
+            )
+        };
+        if handle < 0 { return None; }
+        Some(SpPending { out: Tensor::new(), dmr: Some(out_ptrs), _input: vec![mr.ws(), add.shallow_clone()], handle })
     }
     fn ag(x: Tensor, t: i64) -> SpPending {
         let mut shape = x.size();
@@ -205,7 +235,7 @@ impl SpPending {
         assert!(out.is_contiguous() && out.size()[0] >= x.size()[0] * crate::tp::world().world as i64 && out.data_ptr() as usize % 16 == 0, "ag_into");
         let handle = unsafe { rs_sp_all_gather(x.data_ptr(), out.data_ptr(), x.numel() as i64 * x.kind().elt_size_in_bytes() as i64, 1) };
         assert!(handle >= 0, "rs_sp_all_gather async");
-        SpPending { out: out.narrow(0, 0, t), _input: vec![x], handle }
+        SpPending { out: out.narrow(0, 0, t), dmr: None, _input: vec![x], handle }
     }
     /// Async all-to-all scatter: `x` has shape `[world * l, cols]` (block j goes to rank j); returns `[world, l, cols]`.
     fn a2a(x: Tensor, l: i64) -> SpPending {
@@ -218,12 +248,17 @@ impl SpPending {
         let out = Tensor::empty([w, l, cols], (x.kind(), x.device()));
         let handle = unsafe { rs_sp_alltoall(x.data_ptr(), out.data_ptr(), bytes, 1) };
         assert!(handle >= 0, "rs_sp_alltoall async");
-        SpPending { out, _input: vec![x], handle }
+        SpPending { out, dmr: None, _input: vec![x], handle }
     }
     fn finish(self) -> Tensor {
         extern "C" { fn rs_ar_wait(h: i32) -> i32; }
         assert_eq!(unsafe { rs_ar_wait(self.handle) }, 0, "rs_ar_wait");
         self.out
+    }
+    fn finish_out(self) -> SpOut {
+        extern "C" { fn rs_ar_wait(h: i32) -> i32; }
+        assert_eq!(unsafe { rs_ar_wait(self.handle) }, 0, "rs_ar_wait");
+        match self.dmr { Some(p) => SpOut::Dmr3(p), None => SpOut::Single(self.out) }
     }
 }
 /// The FFN gathers of `Model::ffn_ag_fp8_ok`: per part the act_quant operands of its rows; per MoE group, once the
@@ -418,10 +453,17 @@ enum DeferredRs {
     Plain { y: Tensor },
 }
 impl DeferredRs {
-    fn start(&self, p: (i64, i64, i64, i64, i64)) -> SpPending {
+    fn start(&self, p: (i64, i64, i64, i64, i64), dst_row_off: i64, ctas_hint: i32, allow_dmr: bool) -> SpPending {
         let (a, n, l, _, _) = p;
         match self {
-            DeferredRs::Comb { mr, add_rs } => SpPending::rs_comb(mr, add_rs, a, n, l),
+            DeferredRs::Comb { mr, add_rs } => {
+                if allow_dmr {
+                    if let Some(sp) = SpPending::rs_comb_dmr(mr, add_rs, a, n, l, dst_row_off, ctas_hint) {
+                        return sp;
+                    }
+                }
+                SpPending::rs_comb(mr, add_rs, a, n, l)
+            }
             DeferredRs::CombSplit { mr, add_rs } => {
                 prof("moe.experts", || mr.combine(add_rs, a, n));
                 SpPending::rs(mr.y.narrow(0, a, n), l)
@@ -1859,6 +1901,18 @@ impl Model {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn hc_post_pre_sum(xs: &[&Tensor], res: &Tensor, post: &Tensor, comb: &Tensor, pre: &Tensor) -> (Tensor, Tensor) {
         super::kern::hc_post_pre_sum(xs, res, post, comb, pre)
+    }
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn hc_close_open_dmr(&self, xs: [*const std::ffi::c_void; 3], rows: i64, res: &Tensor, post: &Tensor, comb: &Tensor, pre: &Tensor, f: &Tensor, scale: &Tensor, base: &Tensor)
+                         -> (Tensor, Tensor, Option<(Tensor, Tensor, Tensor)>) {
+        if pf_hc_fuse() && hc_fused() {
+            let c = &self.c;
+            if let Some((y, p, m)) = super::kern::hc_boundary_ptrs(xs, rows, res, post, comb, pre, f, scale, base, c.norm_eps, c.hc_eps, c.hc_iters) {
+                return (y, p, Some(m));
+            }
+        }
+        let (y, p) = super::kern::hc_post_pre_sum_ptrs(xs, res, post, comb, pre);
+        (y, p, None)
     }
     /// The hyper-connection boundary of the encoder: hc_post (over the ranks' partial sums xs) + hc_pre, and the next mixes
     /// with (f, scale, base) over `rows` rows when the fused kernel ran (DS41_PF_HC_FUSE; else the caller's hc_mix_as).
@@ -4267,14 +4321,18 @@ impl Model {
             && !(self.mtp.is_some() && self.c.dspark_targets.iter().any(|&l| l < enc))
     }
 
+    /// Unpadded engram key/value projection for rows `[r0, r0 + nr)` of this rank's local engram rows.
+    fn sp_engram_kv_raw(&self, e: &Engram, er: &ERows, r0: i64, nr: i64) -> Tensor {
+        match er {
+            ERows::Bf16(r) => e.full.mm(&r.narrow(0, r0, nr)),
+            ERows::Q(q, s) => { let (q, s) = (q.narrow(0, r0, nr), s.narrow(0, r0, nr)); e.full.mm_bf16_q(&q, &s).unwrap_or_else(|| e.full.mm(&engram::dequant(&q, &s))) }
+        }
+    }
     /// The engram key / value rows of a rank's share (encoder_sp): rows [r0, r0 + nr) of the chunk's engram rows projected
     /// by the whole wkv, rounded to BF16, padded with zero rows to l -- the BF16 all-reduce of the zero-padded column
     /// shares gives each element its one rank's BF16 value plus zeros, i.e. that value with -0 turned into +0 (the + 0).
     fn sp_engram_kv(&self, e: &Engram, er: &ERows, r0: i64, nr: i64, l: i64) -> Tensor {
-        let kv = match er {
-            ERows::Bf16(r) => e.full.mm(&r.narrow(0, r0, nr)),
-            ERows::Q(q, s) => { let (q, s) = (q.narrow(0, r0, nr), s.narrow(0, r0, nr)); e.full.mm_bf16_q(&q, &s).unwrap_or_else(|| e.full.mm(&engram::dequant(&q, &s))) }
-        };
+        let kv = self.sp_engram_kv_raw(e, er, r0, nr);
         if nr == l { return kv; }
         let out = Tensor::zeros([l, kv.size()[1]], (Kind::BFloat16, self.dev));
         let _ = out.narrow(0, 0, nr).copy_(&kv);
@@ -4511,14 +4569,27 @@ impl Model {
         let defer = sp_defer();
         let interleave = sp_sched();
         let front_pipe = defer && interleave && sp_front_pipe() && np >= 2;
+        // 4-slot modular Direct-MR ring: at most 2 parts are ever live in DMR during front_pipe
+        // (separated across all 3 ranks by 4 full attention kv_all AGs inside layers, and by zg_async[b-4] in end drain).
+        let dmr_slots = if front_pipe && pf_pipe_opt() && sp_end_sparse() { 4usize.min(np) } else { np };
+        let mut slot_max = vec![0i64; dmr_slots];
+        for (b, p) in parts.iter().enumerate() {
+            let s = b % dmr_slots;
+            slot_max[s] = slot_max[s].max(p.2);
+        }
+        let slot_off: Vec<i64> = slot_max.iter().scan(0i64, |acc, &sz| { let o = *acc; *acc += sz; Some(o) }).collect();
+        let dmr_off: Vec<i64> = (0..np).map(|b| slot_off[b % dmr_slots]).collect();
+        let dmr_total: i64 = slot_max.iter().sum();
+        let allow_dmr = hc_fused() && pf_hc_fuse() && self.sp.world == 3 && dmr_total <= 6144;
         let mut def_rs: Option<(DeferredRs, Vec<Option<(Tensor, Tensor, Tensor, Tensor)>>)> = None;
         let mut pending: Vec<Option<(SpPending, Tensor, Tensor, Tensor, Tensor)>> = (0..np).map(|_| None).collect();
-        let start_def = |b: usize, parts: &[(i64, i64, i64, i64, i64)],
+        let start_def = |b: usize, ctas_ov: Option<i32>, parts: &[(i64, i64, i64, i64, i64)],
                          def_rs: &mut Option<(DeferredRs, Vec<Option<(Tensor, Tensor, Tensor, Tensor)>>)>,
                          pending: &mut [Option<(SpPending, Tensor, Tensor, Tensor, Tensor)>]| {
             if let Some((drs, ctx_opt)) = def_rs.as_mut() {
                 if let Some((h2, f_pre, f_post, f_comb)) = ctx_opt[b].take() {
-                    pending[b] = Some((drs.start(parts[b]), h2, f_pre, f_post, f_comb));
+                    let ctas = ctas_ov.unwrap_or(if b == 0 { 48 } else { 24 });
+                    pending[b] = Some((drs.start(parts[b], dmr_off[b], ctas, allow_dmr), h2, f_pre, f_post, f_comb));
                 }
             }
         };
@@ -4532,6 +4603,23 @@ impl Model {
                     Some(self.engram_rows_q(li, &rows, nloc))
                 }
                 _ => None,
+            };
+            // Coalesce 2 adjacent parts' engram.wkv projections (M=2732, cutting 81 MB weight reads 4x -> 2x)
+            // and launch BEFORE pending[b].finish_out() so comb6_dmr on S263 overlaps cleanly!
+            let kv_pair_cache: std::cell::RefCell<Option<(usize, Tensor)>> = std::cell::RefCell::new(None);
+            let take_engram_kv = |b: usize, e: &Engram, er: &ERows| -> Tensor {
+                if let Some((cb, kv)) = kv_pair_cache.borrow_mut().take() {
+                    if cb == b { return kv; }
+                }
+                let nr = parts[b].4;
+                if slices == 1 && (b & 1) == 0 && b + 1 < np && er0[b] + nr == er0[b + 1] {
+                    let nr1 = parts[b + 1].4;
+                    let kv2 = prof("engram", || self.sp_engram_kv_raw(e, er, er0[b], nr + nr1));
+                    *kv_pair_cache.borrow_mut() = Some((b + 1, kv2.narrow(0, nr, nr1)));
+                    kv2.narrow(0, 0, nr)
+                } else {
+                    prof("engram", || self.sp_engram_kv_raw(e, er, er0[b], nr))
+                }
             };
             let early_kv = if slices > 1 {
                 layer.engram.as_ref().zip(erows.as_ref()).map(|(e, er)| {
@@ -4547,27 +4635,65 @@ impl Model {
                              -> (SpPending, Tensor, Tensor, Tensor, Tensor) {
                 let (a, n, l, lo, nr) = parts[b];
                 let has_engram = layer.engram.is_some() && erows.is_some();
+                let kv_nr_opt = if has_engram && !(slices > 1 && b == 0) {
+                    layer.engram.as_ref().zip(erows.as_ref()).map(|(e, er)| take_engram_kv(b, e, er))
+                } else { None };
                 let mut h_pre_opt: Option<Tensor> = None;
                 let mut mix_opt = None;
+                let mut did_engram = false;
                 if let Some((p, res, f_pre, f_post, f_comb)) = pending[b].take() {
-                    let y = p.finish();
-                    if !has_engram {
-                        let (hn, hp, mix) = prof("hc", || self.hc_close_open(&[&y], mix_rows(b), &res, &f_post, &f_comb, &f_pre, &layer.hc.attn_fn, &layer.hc.attn_scale, &layer.hc.attn_base));
-                        hs[b] = hn;
-                        h_pre_opt = Some(hp);
-                        mix_opt = mix;
-                    } else {
-                        hs[b] = prof("hc", || Self::hc_post(&y, &res, &f_post, &f_comb));
+                    let can_fuse_engram = has_engram && img[b].is_none() && hc_fused() && c.dim == 5120 && kv_nr_opt.is_some();
+                    match p.finish_out() {
+                        SpOut::Single(y) => {
+                            if !has_engram {
+                                let (hn, hp, mix) = prof("hc", || self.hc_close_open(&[&y], mix_rows(b), &res, &f_post, &f_comb, &f_pre, &layer.hc.attn_fn, &layer.hc.attn_scale, &layer.hc.attn_base));
+                                hs[b] = hn;
+                                h_pre_opt = Some(hp);
+                                mix_opt = mix;
+                            } else if can_fuse_engram {
+                                let e = layer.engram.as_ref().unwrap();
+                                let (hn, hp) = prof("engram", || super::kern::hc_post_engram_pre(&y, &res, &f_post, &f_comb, &f_pre, kv_nr_opt.as_ref().unwrap(), &e.qk, nr, c.norm_eps));
+                                hs[b] = hn;
+                                h_pre_opt = Some(hp);
+                                did_engram = true;
+                            } else {
+                                hs[b] = prof("hc", || Self::hc_post(&y, &res, &f_post, &f_comb));
+                            }
+                        }
+                        SpOut::Dmr3(ptrs) => {
+                            if !has_engram {
+                                let (hn, hp, mix) = prof("hc", || self.hc_close_open_dmr(ptrs, mix_rows(b), &res, &f_post, &f_comb, &f_pre, &layer.hc.attn_fn, &layer.hc.attn_scale, &layer.hc.attn_base));
+                                hs[b] = hn;
+                                h_pre_opt = Some(hp);
+                                mix_opt = mix;
+                            } else if can_fuse_engram {
+                                let e = layer.engram.as_ref().unwrap();
+                                let (hn, hp) = prof("engram", || super::kern::hc_post_engram_pre_sum_ptrs(ptrs, &res, &f_post, &f_comb, &f_pre, kv_nr_opt.as_ref().unwrap(), &e.qk, nr, c.norm_eps));
+                                hs[b] = hn;
+                                h_pre_opt = Some(hp);
+                                did_engram = true;
+                            } else {
+                                hs[b] = prof("hc", || super::kern::hc_post_sum_ptrs(ptrs, &res, &f_post, &f_comb));
+                            }
+                        }
                     }
                     pms[b] = f_pre;
                 }
-                if let (Some(e), Some(er)) = (&layer.engram, &erows) {
-                    let kv = match &early_kv {
-                        Some(kv) if b == 0 => kv.shallow_clone(),
-                        _ => prof("engram", || self.sp_engram_kv(e, er, er0[b], nr, l)),
-                    };
-                    let g = prof("engram", || super::kern::engram_gate(&hs[b], &kv, &e.qk, c.norm_eps));
-                    hs[b] = match &img[b] { Some(m) => hs[b].where_self(&m.view([-1, 1, 1]), &g), None => g };
+                if !did_engram {
+                    if let (Some(e), Some(er)) = (&layer.engram, &erows) {
+                        let kv = match (&early_kv, &kv_nr_opt) {
+                            (Some(kv), _) if b == 0 => kv.shallow_clone(),
+                            (_, Some(kv_nr)) if nr == l => kv_nr.shallow_clone(),
+                            (_, Some(kv_nr)) => {
+                                let out = Tensor::zeros([l, kv_nr.size()[1]], (Kind::BFloat16, self.dev));
+                                let _ = out.narrow(0, 0, nr).copy_(kv_nr);
+                                out
+                            }
+                            _ => prof("engram", || self.sp_engram_kv(e, er, er0[b], nr, l)),
+                        };
+                        let g = prof("engram", || super::kern::engram_gate(&hs[b], &kv, &e.qk, c.norm_eps));
+                        hs[b] = match &img[b] { Some(m) => hs[b].where_self(&m.view([-1, 1, 1]), &g), None => g };
+                    }
                 }
                 let residual = hs[b].shallow_clone();
                 let (a_pre, a_post, a_comb) = mix_opt.unwrap_or_else(|| prof("hc", || super::kern::hc_mix_as(&hs[b], mix_rows(b), &layer.hc.attn_fn, &layer.hc.attn_scale, &layer.hc.attn_base, c.norm_eps, c.hc_eps, c.hc_iters)).expect("hc_mix_as"));
@@ -4672,24 +4798,62 @@ impl Model {
                                      -> (SpPending, Option<SpPending>, Tensor, Option<Tensor>, Tensor, Tensor, Tensor, Tensor) {
                     let (a, n, l, lo, nr) = parts[b];
                     let has_engram = layer.engram.is_some() && erows.is_some();
+                    let kv_nr_opt = if has_engram {
+                        layer.engram.as_ref().zip(erows.as_ref()).map(|(e, er)| take_engram_kv(b, e, er))
+                    } else { None };
                     let mut h_pre_opt: Option<Tensor> = None;
                     let mut mix_opt = None;
+                    let mut did_engram = false;
                     if let Some((p, res, f_pre, f_post, f_comb)) = pending[b].take() {
-                        let y = p.finish();
-                        if !has_engram {
-                            let (hn, hp, mix) = prof("hc", || self.hc_close_open(&[&y], mix_rows(b), &res, &f_post, &f_comb, &f_pre, &layer.hc.attn_fn, &layer.hc.attn_scale, &layer.hc.attn_base));
-                            hs[b] = hn;
-                            h_pre_opt = Some(hp);
-                            mix_opt = mix;
-                        } else {
-                            hs[b] = prof("hc", || Self::hc_post(&y, &res, &f_post, &f_comb));
+                        let can_fuse_engram = has_engram && img[b].is_none() && hc_fused() && c.dim == 5120 && kv_nr_opt.is_some();
+                        match p.finish_out() {
+                            SpOut::Single(y) => {
+                                if !has_engram {
+                                    let (hn, hp, mix) = prof("hc", || self.hc_close_open(&[&y], mix_rows(b), &res, &f_post, &f_comb, &f_pre, &layer.hc.attn_fn, &layer.hc.attn_scale, &layer.hc.attn_base));
+                                    hs[b] = hn;
+                                    h_pre_opt = Some(hp);
+                                    mix_opt = mix;
+                                } else if can_fuse_engram {
+                                    let e = layer.engram.as_ref().unwrap();
+                                    let (hn, hp) = prof("engram", || super::kern::hc_post_engram_pre(&y, &res, &f_post, &f_comb, &f_pre, kv_nr_opt.as_ref().unwrap(), &e.qk, nr, c.norm_eps));
+                                    hs[b] = hn;
+                                    h_pre_opt = Some(hp);
+                                    did_engram = true;
+                                } else {
+                                    hs[b] = prof("hc", || Self::hc_post(&y, &res, &f_post, &f_comb));
+                                }
+                            }
+                            SpOut::Dmr3(ptrs) => {
+                                if !has_engram {
+                                    let (hn, hp, mix) = prof("hc", || self.hc_close_open_dmr(ptrs, mix_rows(b), &res, &f_post, &f_comb, &f_pre, &layer.hc.attn_fn, &layer.hc.attn_scale, &layer.hc.attn_base));
+                                    hs[b] = hn;
+                                    h_pre_opt = Some(hp);
+                                    mix_opt = mix;
+                                } else if can_fuse_engram {
+                                    let e = layer.engram.as_ref().unwrap();
+                                    let (hn, hp) = prof("engram", || super::kern::hc_post_engram_pre_sum_ptrs(ptrs, &res, &f_post, &f_comb, &f_pre, kv_nr_opt.as_ref().unwrap(), &e.qk, nr, c.norm_eps));
+                                    hs[b] = hn;
+                                    h_pre_opt = Some(hp);
+                                    did_engram = true;
+                                } else {
+                                    hs[b] = prof("hc", || super::kern::hc_post_sum_ptrs(ptrs, &res, &f_post, &f_comb));
+                                }
+                            }
                         }
                         pms[b] = f_pre;
                     }
-                    if let (Some(e), Some(er)) = (&layer.engram, &erows) {
-                        let kv = prof("engram", || self.sp_engram_kv(e, er, er0[b], nr, l));
-                        let g = prof("engram", || super::kern::engram_gate(&hs[b], &kv, &e.qk, c.norm_eps));
-                        hs[b] = match &img[b] { Some(m) => hs[b].where_self(&m.view([-1, 1, 1]), &g), None => g };
+                    if !did_engram {
+                        if let (Some(e), Some(kv_nr)) = (&layer.engram, &kv_nr_opt) {
+                            let kv = if nr == l {
+                                kv_nr.shallow_clone()
+                            } else {
+                                let out = Tensor::zeros([l, kv_nr.size()[1]], (Kind::BFloat16, self.dev));
+                                let _ = out.narrow(0, 0, nr).copy_(kv_nr);
+                                out
+                            };
+                            let g = prof("engram", || super::kern::engram_gate(&hs[b], &kv, &e.qk, c.norm_eps));
+                            hs[b] = match &img[b] { Some(m) => hs[b].where_self(&m.view([-1, 1, 1]), &g), None => g };
+                        }
                     }
                     let residual = hs[b].shallow_clone();
                     let (a_pre, a_post, a_comb) = mix_opt.unwrap_or_else(|| prof("hc", || super::kern::hc_mix_as(&hs[b], mix_rows(b), &layer.hc.attn_fn, &layer.hc.attn_scale, &layer.hc.attn_base, c.norm_eps, c.hc_eps, c.hc_iters)).expect("hc_mix_as"));
@@ -4749,7 +4913,8 @@ impl Model {
                 for b in 0..if front_pipe { 1 } else { np } {
                     fronts[b] = Some(run_front_toa(b, &mut hs, &mut pms, &mut pending));
                 }
-                if front_pipe { start_def(1, parts, &mut def_rs, &mut pending); }
+                let dmr_ctas_b = if ratio > 0 { Some(12) } else { Some(24) };
+                if front_pipe { start_def(1, dmr_ctas_b, parts, &mut def_rs, &mut pending); }
                 for b in 0..np {
                     let (_, n, l, lo, nr) = parts[b];
                     let pos_loc = poss[b].narrow(0, lo, nr);
@@ -4816,7 +4981,7 @@ impl Model {
                     if front_pipe && b + 1 < np {
                         fronts[b + 1] = Some(run_front_toa(b + 1, &mut hs, &mut pms, &mut pending));
                     }
-                    if front_pipe && b + 2 < np { start_def(b + 2, parts, &mut def_rs, &mut pending); }
+                    if front_pipe && b + 2 < np { start_def(b + 2, dmr_ctas_b, parts, &mut def_rs, &mut pending); }
                     ffn_in(b, (AttnPend::Ready(y_loc), residual, a_pre, a_post, a_comb));
                 }
             } else {
@@ -4825,9 +4990,9 @@ impl Model {
             let mut fronts: Vec<Option<_>> = (0..np).map(|_| None).collect();
             for b in 0..if front_pipe { slices } else { np } {
                 fronts[b] = Some(run_front(b, &mut hs, &mut pms, &mut pending));
-                if b + 2 < slices { start_def(b + 2, parts, &mut def_rs, &mut pending); }
+                if b + 2 < slices { start_def(b + 2, None, parts, &mut def_rs, &mut pending); }
             }
-            if front_pipe { start_def(slices, parts, &mut def_rs, &mut pending); }
+            if front_pipe { start_def(slices, None, parts, &mut def_rs, &mut pending); }
             let mut prev = Vec::new();
             for b in (0..np).filter(|&b| b == 0 || b >= slices) {
                 let end = if b == 0 { slices } else { b + 1 };
@@ -4873,7 +5038,7 @@ impl Model {
                     }
                     if !pf_pipe_opt() { next_front(); }
                 }
-                if front_pipe && end + 1 < np { start_def(end + 1, parts, &mut def_rs, &mut pending); }
+                if front_pipe && end + 1 < np { start_def(end + 1, None, parts, &mut def_rs, &mut pending); }
                 if interleave {
                     for (j, v) in prev.drain(..) { ffn_in(j, v); }
                 }
@@ -4903,46 +5068,59 @@ impl Model {
             if front_pipe {
                 let mut ctx_opt: Vec<Option<(Tensor, Tensor, Tensor, Tensor)>> = ctx.into_iter().map(Some).collect();
                 let (h2, f_pre, f_post, f_comb) = ctx_opt[0].take().unwrap();
-                pending[0] = Some((drs.start(parts[0]), h2, f_pre, f_post, f_comb));
+                pending[0] = Some((drs.start(parts[0], dmr_off[0], 48, allow_dmr), h2, f_pre, f_post, f_comb));
                 def_rs = Some((drs, ctx_opt));
-                if slices > 1 { start_def(1, parts, &mut def_rs, &mut pending); }
+                if slices > 1 { start_def(1, None, parts, &mut def_rs, &mut pending); }
             } else {
                 for (b, (h2, f_pre, f_post, f_comb)) in ctx.into_iter().enumerate() {
-                    let p = drs.start(parts[b]);
+                    let ctas = if b == 0 { 48 } else { 24 };
+                    let p = drs.start(parts[b], dmr_off[b], ctas, allow_dmr);
                     if defer || b + 1 == np { pending[b] = Some((p, h2, f_pre, f_post, f_comb)); continue; }
-                    let y = p.finish();
-                    hs[b] = prof("hc", || Self::hc_post(&y, &h2, &f_post, &f_comb));
+                    hs[b] = match p.finish_out() {
+                        SpOut::Single(y) => prof("hc", || Self::hc_post(&y, &h2, &f_post, &f_comb)),
+                        SpOut::Dmr3(ptrs) => prof("hc", || super::kern::hc_post_sum_ptrs(ptrs, &h2, &f_post, &f_comb)),
+                    };
                     pms[b] = f_pre;
                 }
             }
         }
         let sparse_pipe = pf_pipe_opt() && sp_end_sparse();
         if !sparse_pipe {
-            for b in 0..np { start_def(b, parts, &mut def_rs, &mut pending); }
+            for b in 0..np { start_def(b, Some(48), parts, &mut def_rs, &mut pending); }
         }
-        let mut pg_async = Vec::new();
-        let mut zg_async = Vec::new();
+        let mut pg_async: Vec<SpPending> = Vec::new();
+        let mut zg_done: Vec<Option<Tensor>> = (0..np).map(|_| None).collect();
+        let mut zg_async: Vec<Option<SpPending>> = (0..np).map(|_| None).collect();
         for b in 0..np {
             if sparse_pipe {
-                start_def(b, parts, &mut def_rs, &mut pending);
-                if b + 1 < np { start_def(b + 1, parts, &mut def_rs, &mut pending); }
+                if allow_dmr && b >= dmr_slots {
+                    if let Some(zp) = zg_async[b - dmr_slots].take() { zg_done[b - dmr_slots] = Some(zp.finish()); }
+                }
+                start_def(b, Some(48), parts, &mut def_rs, &mut pending);
+                if b + 1 < np && (!allow_dmr || b + 1 < dmr_slots) {
+                    start_def(b + 1, Some(48), parts, &mut def_rs, &mut pending);
+                }
                 let n = parts[b].1;
                 let z = if let Some((p, res, pre, post, comb)) = pending[b].take() {
                     pg_async.push(SpPending::ag(pre.shallow_clone(), n));
-                    let y = p.finish();
-                    let (hn, z) = prof("hc", || Self::hc_post_pre(&y, &res, &post, &comb, &pre));
+                    let (hn, z) = match p.finish_out() {
+                        SpOut::Single(y) => prof("hc", || Self::hc_post_pre(&y, &res, &post, &comb, &pre)),
+                        SpOut::Dmr3(ptrs) => prof("hc", || super::kern::hc_post_pre_sum_ptrs(ptrs, &res, &post, &comb, &pre)),
+                    };
                     hs[b] = hn;
                     z
                 } else {
                     pg_async.push(SpPending::ag(pms[b].shallow_clone(), n));
                     Self::hc_pre(&hs[b], &pms[b])
                 };
-                zg_async.push(SpPending::ag(z, n));
+                zg_async[b] = Some(SpPending::ag(z, n));
                 continue;
             }
             if let Some((p, res, f_pre, f_post, f_comb)) = pending[b].take() {
-                let y = p.finish();
-                hs[b] = prof("hc", || Self::hc_post(&y, &res, &f_post, &f_comb));
+                hs[b] = match p.finish_out() {
+                    SpOut::Single(y) => prof("hc", || Self::hc_post(&y, &res, &f_post, &f_comb)),
+                    SpOut::Dmr3(ptrs) => prof("hc", || super::kern::hc_post_sum_ptrs(ptrs, &res, &f_post, &f_comb)),
+                };
                 pms[b] = f_pre;
             }
         }
@@ -4987,7 +5165,7 @@ impl Model {
             let _ = buf.narrow(0, b as i64 * k, rows.len() as i64).copy_(&hs[b].index_select(0, &Tensor::from_slice(&rows).to_device(self.dev)));
         }
         let pg = if sparse_pipe { pg_async.into_iter().map(SpPending::finish).collect() } else { pg };
-        let zg = if sparse_pipe { zg_async.into_iter().map(SpPending::finish).collect() } else { zg };
+        let zg = if sparse_pipe { zg_done.into_iter().zip(zg_async).map(|(d, p)| d.unwrap_or_else(|| p.unwrap().finish())).collect() } else { zg };
         let gat = sp_ag(&buf, wd * np as i64 * k);   // [w np k, hc, dim]: rank r's slots at r np k
         assert_eq!(unsafe { rs_comm_mode(0) }, 0, "rs_comm_mode");
         let mut full = if std::env::var("DS41_SP_GATHER_CANARY").is_ok_and(|v| v == "1") { Tensor::full([t, hc, dim], f64::NAN, (Kind::BFloat16, self.dev)) }

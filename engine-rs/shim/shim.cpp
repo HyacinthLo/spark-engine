@@ -644,6 +644,8 @@ int glm53_rdma_arn_rows_cuda(const void*, void*, long long, int, cudaStream_t);
 int glm53_rdma_arn_rows_bf16r_cuda(const float*, void*, long long, long long, cudaStream_t);
 int glm53_rdma_arn_rows_bf16r_b16_cuda(const void*, void*, long long, long long, cudaStream_t);
 int glm53_rdma_arn_rows_bf16r_comb_cuda(const void*, int, const int*, const float*, int, int, void*, long long, long long, cudaStream_t);
+int glm53_rdma_arn_dmr_ready();
+int glm53_rdma_arn_dmr_rs_comb_cuda(const void*, int, const int*, const void*, int, int, long long, long long, long long, int, const void**, cudaStream_t);
 int glm53_rdma_arn_b16_cuda(const void*, void*, long long, cudaStream_t);
 }
 
@@ -805,6 +807,15 @@ int rs_sp_reduce_scatter_comb(const void* pout, int pair_b16, const int* pairmap
     if (g_comm_mode) { const int r = on_comm(f, !async); return async ? r : (r == 0 ? 0 : -2); }
     if (async) return -1;
     return f(cur_stream()) == 0 ? 0 : -2;
+}
+int rs_sp_dmr_ready() { return (rdma_arn_on() && glm53_rdma_arn_dmr_ready()) ? 1 : 0; }
+int rs_sp_reduce_scatter_comb_dmr(const void* pout, int pair_b16, const int* pairmap, const void* add, int topk, int hcols,
+                                  int64_t n_valid_rows, int64_t l_rows, int64_t dst_row_off, int ctas_hint, const void** out_ptrs) {
+    if (!rdma_arn_on() || !g_comm_mode || !glm53_rdma_arn_dmr_ready()) return -1;
+    auto f = [&](cudaStream_t s) {
+        return glm53_rdma_arn_dmr_rs_comb_cuda(pout, pair_b16, pairmap, add, topk, hcols, n_valid_rows, l_rows, dst_row_off, ctas_hint, out_ptrs, s);
+    };
+    return on_comm(f, false);
 }
 int rs_reduce_scatter_comm_async(void* in, void* out, int64_t numel_out) {
     if (!rdma_arn_on() || !g_comm_mode || (numel_out * 4) % 16) return -1;

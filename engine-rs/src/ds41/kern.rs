@@ -98,6 +98,9 @@ extern "C" {
     fn ds41_hc_post(x: *const std::ffi::c_void, res: *const std::ffi::c_void, post: *const f32, comb: *const f32, y: *mut std::ffi::c_void, t: i32, d: i32, st: *mut std::ffi::c_void) -> i32;
     fn ds41_hc_post_pre(x: *const std::ffi::c_void, res: *const std::ffi::c_void, post: *const f32, comb: *const f32, pre: *const f32, y: *mut std::ffi::c_void, pre_out: *mut std::ffi::c_void, t: i32, d: i32, st: *mut std::ffi::c_void) -> i32;
     fn ds41_hc_post_pre_sum(x0: *const std::ffi::c_void, x1: *const std::ffi::c_void, x2: *const std::ffi::c_void, res: *const std::ffi::c_void, post: *const f32, comb: *const f32, pre: *const f32, y: *mut std::ffi::c_void, pre_out: *mut std::ffi::c_void, t: i32, d: i32, st: *mut std::ffi::c_void) -> i32;
+    fn ds41_hc_post_sum(x0: *const std::ffi::c_void, x1: *const std::ffi::c_void, x2: *const std::ffi::c_void, res: *const std::ffi::c_void, post: *const f32, comb: *const f32, y: *mut std::ffi::c_void, t: i32, d: i32, st: *mut std::ffi::c_void) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    fn ds41_hc_post_engram_pre_sum(x0: *const std::ffi::c_void, x1: *const std::ffi::c_void, x2: *const std::ffi::c_void, res: *const std::ffi::c_void, post: *const f32, comb: *const f32, pre: *const f32, kv: *const std::ffi::c_void, qk: *const f32, qk_stride: i32, y: *mut std::ffi::c_void, pre_out: *mut std::ffi::c_void, t: i32, nr: i32, d: i32, eps: f32, st: *mut std::ffi::c_void) -> i32;
     fn ds41_index_score_cand(q: *const std::ffi::c_void, k: *const std::ffi::c_void, k_packed: i32, w: *const std::ffi::c_void, pos: *const i64, ratio: i32, cand: *const bool, out: *mut std::ffi::c_void, t: i32, tc: i32, st: *mut std::ffi::c_void) -> i32;
     fn ds41_index_score(q: *const std::ffi::c_void, k: *const std::ffi::c_void, k_packed: i32, w: *const std::ffi::c_void, pos: *const i64, ratio: i32, out: *mut std::ffi::c_void,
                         t: i32, tc: i32, st: *mut std::ffi::c_void) -> i32;
@@ -1076,6 +1079,85 @@ pub fn hc_post_pre_sum(xs: &[&Tensor], res: &Tensor, post: &Tensor, comb: &Tenso
         post.contiguous().data_ptr() as *const f32, comb.contiguous().data_ptr() as *const f32, pre.contiguous().data_ptr() as *const f32,
         y.data_ptr(), pre_out.data_ptr(), t as i32, d as i32, rs_current_stream()) }, 0, "ds41_hc_post_pre_sum");
     (y, pre_out)
+}
+
+/// Raw-pointer Direct-MR variants of `hc_post_sum`, `hc_post_pre_sum`, and `hc_boundary` for 3-rank host-mapped buffers.
+#[allow(clippy::too_many_arguments)]
+pub fn hc_post_sum_ptrs(xs: [*const std::ffi::c_void; 3], res: &Tensor, post: &Tensor, comb: &Tensor) -> Tensor {
+    let res = res.to_kind(Kind::BFloat16).contiguous();
+    let (t, d) = (res.size()[0], res.size()[2]);
+    let y = Tensor::empty([t, 4, d], (Kind::BFloat16, res.device()));
+    assert_eq!(unsafe { ds41_hc_post_sum(xs[0], xs[1], xs[2], res.data_ptr(),
+        post.contiguous().data_ptr() as *const f32, comb.contiguous().data_ptr() as *const f32,
+        y.data_ptr(), t as i32, d as i32, rs_current_stream()) }, 0, "ds41_hc_post_sum");
+    y
+}
+#[allow(clippy::too_many_arguments)]
+pub fn hc_post_pre_sum_ptrs(xs: [*const std::ffi::c_void; 3], res: &Tensor, post: &Tensor, comb: &Tensor, pre: &Tensor) -> (Tensor, Tensor) {
+    let res = res.to_kind(Kind::BFloat16).contiguous();
+    let (t, d) = (res.size()[0], res.size()[2]);
+    let y = Tensor::empty([t, 4, d], (Kind::BFloat16, res.device()));
+    let pre_out = Tensor::empty([t, d], (Kind::BFloat16, res.device()));
+    assert_eq!(unsafe { ds41_hc_post_pre_sum(xs[0], xs[1], xs[2], res.data_ptr(),
+        post.contiguous().data_ptr() as *const f32, comb.contiguous().data_ptr() as *const f32, pre.contiguous().data_ptr() as *const f32,
+        y.data_ptr(), pre_out.data_ptr(), t as i32, d as i32, rs_current_stream()) }, 0, "ds41_hc_post_pre_sum");
+    (y, pre_out)
+}
+/// Fused 0-ULP Engram layer boundary: 3-rank DMR BF16 sum + `hc_post` + `engram_gate` + `hc_pre` in one pass.
+/// `kv` holds `[nr, 5*D]` BF16 (only the first `nr <= T` rows are real; rows `>= nr` preserve `hc_post` identically to zero-padded `kv`).
+#[allow(clippy::too_many_arguments)]
+pub fn hc_post_engram_pre_sum_ptrs(xs: [*const std::ffi::c_void; 3], res: &Tensor, post: &Tensor, comb: &Tensor, pre: &Tensor,
+                                   kv: &Tensor, qk: &Tensor, nr: i64, eps: f64) -> (Tensor, Tensor) {
+    let res = res.to_kind(Kind::BFloat16).contiguous();
+    let kv = kv.to_kind(Kind::BFloat16).contiguous();
+    let qk = qk.to_kind(Kind::Float).contiguous();
+    let (t, d) = (res.size()[0], res.size()[2]);
+    let stride = if qk.dim() == 1 { 0 } else { d as i32 };
+    let y = Tensor::empty([t, 4, d], (Kind::BFloat16, res.device()));
+    let pre_out = Tensor::empty([t, d], (Kind::BFloat16, res.device()));
+    assert_eq!(unsafe { ds41_hc_post_engram_pre_sum(xs[0], xs[1], xs[2], res.data_ptr(),
+        post.contiguous().data_ptr() as *const f32, comb.contiguous().data_ptr() as *const f32, pre.contiguous().data_ptr() as *const f32,
+        kv.data_ptr(), qk.data_ptr() as *const f32, stride,
+        y.data_ptr(), pre_out.data_ptr(), t as i32, nr as i32, d as i32, eps as f32, rs_current_stream()) }, 0, "ds41_hc_post_engram_pre_sum");
+    (y, pre_out)
+}
+/// Single-input variant (`SpOut::Single`) of fused `hc_post` + `engram_gate` + `hc_pre`.
+#[allow(clippy::too_many_arguments)]
+pub fn hc_post_engram_pre(x: &Tensor, res: &Tensor, post: &Tensor, comb: &Tensor, pre: &Tensor,
+                          kv: &Tensor, qk: &Tensor, nr: i64, eps: f64) -> (Tensor, Tensor) {
+    let x = x.to_kind(Kind::BFloat16).contiguous();
+    let res = res.to_kind(Kind::BFloat16).contiguous();
+    let kv = kv.to_kind(Kind::BFloat16).contiguous();
+    let qk = qk.to_kind(Kind::Float).contiguous();
+    let (t, d) = (res.size()[0], res.size()[2]);
+    let stride = if qk.dim() == 1 { 0 } else { d as i32 };
+    let y = Tensor::empty([t, 4, d], (Kind::BFloat16, res.device()));
+    let pre_out = Tensor::empty([t, d], (Kind::BFloat16, res.device()));
+    assert_eq!(unsafe { ds41_hc_post_engram_pre_sum(x.data_ptr(), std::ptr::null(), std::ptr::null(), res.data_ptr(),
+        post.contiguous().data_ptr() as *const f32, comb.contiguous().data_ptr() as *const f32, pre.contiguous().data_ptr() as *const f32,
+        kv.data_ptr(), qk.data_ptr() as *const f32, stride,
+        y.data_ptr(), pre_out.data_ptr(), t as i32, nr as i32, d as i32, eps as f32, rs_current_stream()) }, 0, "ds41_hc_post_engram_pre");
+    (y, pre_out)
+}
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+pub fn hc_boundary_ptrs(xs: [*const std::ffi::c_void; 3], rows: i64, res: &Tensor, post: &Tensor, comb: &Tensor, pre: &Tensor,
+                        f: &Tensor, scale: &Tensor, base: &Tensor, norm_eps: f64, eps: f64, iters: i64)
+                        -> Option<(Tensor, Tensor, (Tensor, Tensor, Tensor))> {
+    if res.kind() != Kind::BFloat16 || !res.is_contiguous() { return None; }
+    let (t, d) = (res.size()[0], res.size()[2]);
+    let o = (Kind::Float, res.device());
+    let y = Tensor::empty([t, 4, d], (Kind::BFloat16, res.device()));
+    let pre_out = Tensor::empty([t, d], (Kind::BFloat16, res.device()));
+    let (npre, npost, ncomb) = (Tensor::empty([t, 4], o), Tensor::empty([t, 4], o), Tensor::empty([t, 4, 4], o));
+    let part = Tensor::empty([8 * t * 25], o);
+    let (post, comb, pre) = (post.contiguous(), comb.contiguous(), pre.contiguous());
+    let rc = unsafe { ds41_hc_boundary(xs[0], xs[1], xs[2], res.data_ptr(), post.data_ptr() as *const f32, comb.data_ptr() as *const f32, pre.data_ptr() as *const f32,
+        y.data_ptr(), pre_out.data_ptr(), f.data_ptr() as *const f32, scale.data_ptr() as *const f32, base.data_ptr() as *const f32,
+        npre.data_ptr() as *mut f32, npost.data_ptr() as *mut f32, ncomb.data_ptr() as *mut f32, part.data_ptr() as *mut f32,
+        t as i32, rows as i32, d as i32, norm_eps as f32, eps as f32, iters as i32, rs_current_stream()) };
+    if rc == 1 || rc == 2 { return None; }
+    assert_eq!(rc, 0, "ds41_hc_boundary_ptrs");
+    Some((y, pre_out, (npre, npost, ncomb)))
 }
 
 /// One hyper-connection boundary in one pass over the streams (DS41_PF_HC_FUSE): `hc_post_pre_sum` (xs: the 1..3 ranks' BF16
@@ -4602,6 +4684,137 @@ mod pf_l1_tests {
             let (hq, hs) = swiglu_quant_fp8(&gu, 10.0);
             fp8_gemm_mx_q_into(&hq, &hs, &w2, &s2, &y1);
             assert!(bits(&y0, &y1), "sh_q8 mismatch m={m} inter={inter}");
+        }
+    }
+
+    #[test]
+    fn hc_post_pre_part_swz3_0ulp() {
+        extern "C" { fn ds41_hc_test(s8: i32, shape: i32); }
+        let _g = crate::rtorch::no_grad_guard();
+        let dev = Device::Cuda(0);
+        let bits = |a: &Tensor, b: &Tensor| a.view(-1).to_device(Device::Cpu).equal(&b.view(-1).to_device(Device::Cpu));
+        unsafe { ds41_hc_test(1, 0); }
+        let d = 5120i64;
+        let fn_w = Tensor::randn([24, 4 * d], (Kind::Float, dev));
+        let scale = Tensor::randn([3], (Kind::Float, dev));
+        let base = Tensor::randn([24], (Kind::Float, dev));
+        for t in [13i64, 640, 683] {
+            let x0 = Tensor::randn([t, d], (Kind::Float, dev)).to_kind(Kind::BFloat16);
+            let x1 = Tensor::randn([t, d], (Kind::Float, dev)).to_kind(Kind::BFloat16);
+            let x2 = Tensor::randn([t, d], (Kind::Float, dev)).to_kind(Kind::BFloat16);
+            let res = Tensor::randn([t, 4, d], (Kind::Float, dev)).to_kind(Kind::BFloat16);
+            let post = Tensor::randn([t, 4], (Kind::Float, dev));
+            let comb = Tensor::randn([t, 4, 4], (Kind::Float, dev));
+            let pre = Tensor::randn([t, 4], (Kind::Float, dev));
+
+            let (y_ref, p_ref) = hc_post_pre_sum(&[&x0, &x1, &x2], &res, &post, &comb, &pre);
+            let (np_ref, npo_ref, nc_ref) = hc_mix_as(&y_ref, 1920, &fn_w, &scale, &base, 1e-6, 1e-4, 20).unwrap();
+
+            let ptrs = [x0.data_ptr() as *const std::ffi::c_void, x1.data_ptr() as *const std::ffi::c_void, x2.data_ptr() as *const std::ffi::c_void];
+            let (y_swz, p_swz, (np_swz, npo_swz, nc_swz)) =
+                hc_boundary_ptrs(ptrs, 1920, &res, &post, &comb, &pre, &fn_w, &scale, &base, 1e-6, 1e-4, 20).unwrap();
+            assert!(bits(&y_ref, &y_swz), "swz3 y 0-ULP mismatch t={t}");
+            assert!(bits(&p_ref, &p_swz), "swz3 pre_out 0-ULP mismatch t={t}");
+            assert!(bits(&np_ref, &np_swz), "swz3 npre 0-ULP mismatch t={t}");
+            assert!(bits(&npo_ref, &npo_swz), "swz3 npost 0-ULP mismatch t={t}");
+            assert!(bits(&nc_ref, &nc_swz), "swz3 ncomb 0-ULP mismatch t={t}");
+
+            let y_post = hc_post_sum_ptrs(ptrs, &res, &post, &comb);
+            assert!(bits(&y_ref, &y_post), "hc_post_sum_ptrs 0-ULP mismatch t={t}");
+        }
+        unsafe { ds41_hc_test(-1, -1); }
+    }
+
+    #[test]
+    fn hc_post_engram_pre_sum_0ulp() {
+        let dev = Device::Cuda(0);
+        let _g = crate::rtorch::no_grad_guard();
+        crate::rtorch::manual_seed(55);
+
+        // 1. Fused hc_post_engram_pre_sum_ptrs (NW=3) & hc_post_engram_pre (NW=1), with nr < T padding!
+        let (t, nr, d) = (37i64, 34i64, 5120i64);
+        let x0 = Tensor::randn([t, d], (Kind::Float, dev)).to_kind(Kind::BFloat16);
+        let x1 = Tensor::randn([t, d], (Kind::Float, dev)).to_kind(Kind::BFloat16);
+        let x2 = Tensor::randn([t, d], (Kind::Float, dev)).to_kind(Kind::BFloat16);
+        let res = Tensor::randn([t, 4, d], (Kind::Float, dev)).to_kind(Kind::BFloat16);
+        let post = Tensor::randn([t, 4], (Kind::Float, dev));
+        let comb = Tensor::randn([t, 4, 4], (Kind::Float, dev));
+        let pre = Tensor::randn([t, 4], (Kind::Float, dev));
+        let kv_nr = Tensor::randn([nr, 5 * d], (Kind::Float, dev)).to_kind(Kind::BFloat16);
+        let kv_pad = Tensor::zeros([t, 5 * d], (Kind::BFloat16, dev));
+        let _ = kv_pad.narrow(0, 0, nr).copy_(&kv_nr);
+        let qk = Tensor::randn([4, d], (Kind::Float, dev));
+        let eps = 1e-6;
+
+        // NW=3 reference: hc_post_sum_ptrs -> engram_gate -> hc_pre
+        let ptrs = [x0.data_ptr() as *const std::ffi::c_void, x1.data_ptr() as *const std::ffi::c_void, x2.data_ptr() as *const std::ffi::c_void];
+        let h_ref3 = hc_post_sum_ptrs(ptrs, &res, &post, &comb);
+        let y_ref3 = engram_gate(&h_ref3, &kv_pad, &qk, eps);
+        let p_ref3 = hc_pre(&y_ref3, &pre);
+        let (y_f3, p_f3) = hc_post_engram_pre_sum_ptrs(ptrs, &res, &post, &comb, &pre, &kv_nr, &qk, nr, eps);
+        assert!(y_f3.view_dtype(Kind::Int16).to_device(Device::Cpu).equal(&y_ref3.view_dtype(Kind::Int16).to_device(Device::Cpu)),
+                "hc_post_engram_pre_sum_ptrs y not 0-ULP exact");
+        assert!(p_f3.view_dtype(Kind::Int16).to_device(Device::Cpu).equal(&p_ref3.view_dtype(Kind::Int16).to_device(Device::Cpu)),
+                "hc_post_engram_pre_sum_ptrs pre_out not 0-ULP exact");
+
+        // NW=1 reference: hc_post -> engram_gate -> hc_pre
+        let h_ref1 = hc_post(&x0, &res, &post, &comb);
+        let y_ref1 = engram_gate(&h_ref1, &kv_pad, &qk, eps);
+        let p_ref1 = hc_pre(&y_ref1, &pre);
+        let (y_f1, p_f1) = hc_post_engram_pre(&x0, &res, &post, &comb, &pre, &kv_nr, &qk, nr, eps);
+        assert!(y_f1.view_dtype(Kind::Int16).to_device(Device::Cpu).equal(&y_ref1.view_dtype(Kind::Int16).to_device(Device::Cpu)),
+                "hc_post_engram_pre y not 0-ULP exact");
+        assert!(p_f1.view_dtype(Kind::Int16).to_device(Device::Cpu).equal(&p_ref1.view_dtype(Kind::Int16).to_device(Device::Cpu)),
+                "hc_post_engram_pre pre_out not 0-ULP exact");
+
+    }
+
+    #[test]
+    fn hc_post_engram_pre_sum_vec_0ulp() {
+        if !crate::rtorch::Cuda::is_available() { return; }
+        let dev = Device::Cuda(0);
+        crate::rtorch::manual_seed(202611);
+        let d = 5120i64;
+        let eps = 1e-6;
+        // 1. Vectorized SMEM-staged hc_post_engram_pre_sum_kernel<NW=1,2,3, D=5120> 0-ULP vs hc_post(_sum) + engram_gate + hc_pre
+        for &(t, nr) in &[(13i64, 13i64), (17, 11)] {
+            let x0 = (Tensor::randn([t, d], (Kind::Float, dev)) * 0.5).to_kind(Kind::BFloat16);
+            let x1 = (Tensor::randn([t, d], (Kind::Float, dev)) * 0.5).to_kind(Kind::BFloat16);
+            let x2 = (Tensor::randn([t, d], (Kind::Float, dev)) * 0.5).to_kind(Kind::BFloat16);
+            let res = (Tensor::randn([t, 4, d], (Kind::Float, dev)) * 0.5).to_kind(Kind::BFloat16);
+            let post = Tensor::randn([t, 4], (Kind::Float, dev)) * 0.25;
+            let comb = Tensor::randn([t, 4, 4], (Kind::Float, dev)) * 0.25;
+            let pre = Tensor::randn([t, 4], (Kind::Float, dev)) * 0.25;
+            let kv_nr = (Tensor::randn([nr, 5 * d], (Kind::Float, dev)) * 0.5).to_kind(Kind::BFloat16);
+            let kv_pad = if nr == t {
+                kv_nr.shallow_clone()
+            } else {
+                let z = Tensor::zeros([t, 5 * d], (Kind::BFloat16, dev));
+                let _ = z.narrow(0, 0, nr).copy_(&kv_nr);
+                z
+            };
+            let qk = Tensor::randn([4, d], (Kind::Float, dev)) * 0.5;
+            // NW = 1
+            let h1_ref = engram_gate(&hc_post(&x0, &res, &post, &comb), &kv_pad, &qk, eps);
+            let p1_ref = hc_pre(&h1_ref, &pre);
+            let (h1_got, p1_got) = hc_post_engram_pre(&x0, &res, &post, &comb, &pre, &kv_nr, &qk, nr, eps);
+            assert!(h1_got.view_dtype(Kind::Int16).to_device(Device::Cpu)
+                    .equal(&h1_ref.view_dtype(Kind::Int16).to_device(Device::Cpu)),
+                    "hc_post_engram_pre NW=1 h mismatch t={t} nr={nr}");
+            assert!(p1_got.view_dtype(Kind::Int16).to_device(Device::Cpu)
+                    .equal(&p1_ref.view_dtype(Kind::Int16).to_device(Device::Cpu)),
+                    "hc_post_engram_pre NW=1 pre mismatch t={t} nr={nr}");
+            // NW = 3
+            let ptrs = [x0.data_ptr() as *const std::ffi::c_void, x1.data_ptr() as *const std::ffi::c_void, x2.data_ptr() as *const std::ffi::c_void];
+            let h3_ref = engram_gate(&hc_post_sum_ptrs(ptrs, &res, &post, &comb), &kv_pad, &qk, eps);
+            let p3_ref = hc_pre(&h3_ref, &pre);
+            let (h3_got, p3_got) = hc_post_engram_pre_sum_ptrs(ptrs, &res, &post, &comb, &pre, &kv_nr, &qk, nr, eps);
+            assert!(h3_got.view_dtype(Kind::Int16).to_device(Device::Cpu)
+                    .equal(&h3_ref.view_dtype(Kind::Int16).to_device(Device::Cpu)),
+                    "hc_post_engram_pre_sum NW=3 h mismatch t={t} nr={nr}");
+            assert!(p3_got.view_dtype(Kind::Int16).to_device(Device::Cpu)
+                    .equal(&p3_ref.view_dtype(Kind::Int16).to_device(Device::Cpu)),
+                    "hc_post_engram_pre_sum NW=3 pre mismatch t={t} nr={nr}");
         }
     }
 }
