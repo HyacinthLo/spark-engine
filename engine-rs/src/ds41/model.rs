@@ -31,7 +31,7 @@ impl Mxfp4W {
 /// FP8 E4M3 linear weight as stored: bytes [n, k] (Uint8) and E8M0 scales per 32x32 block. `mm` quantizes the
 /// activation (UE8M0 per 32) and multiplies: up to 8 rows with the decode GEMV (ds41.cu), more rows with the BF16 MMA
 /// GEMM (ds41_fp8_mm); DS41_GEMV=0 forces the v0 exact BF16 dequantization + cuBLAS for every size.
-pub struct Fp8W { pub(super) w: Tensor, pub(super) s: Tensor, pub(super) fp4: Option<Mxfp4W> }
+pub struct Fp8W { pub(super) w: Tensor, pub(super) s: Tensor, pub(super) s_lt: Option<Tensor>, pub(super) fp4: Option<Mxfp4W> }
 /// DS41_PARITY=1 (single rank, golden checks): round every expert's output and the shared expert's output to BF16 before
 /// they are summed, like the official MoE (expert-parallel there, so each expert output is complete). With TP the
 /// partial sums are kept in FP32 instead (rounding a partial is not the official operation either).
@@ -328,15 +328,18 @@ impl FfnQ8 {
                 if pf_sh_q8() {
                     // swiglu_quant_fp8 rounds gu to BF16 before SwiGLU -> BF16 w13 output is L0 bit-exact!
                     let gu = sm.w13.mm_bf16_q(&q.narrow(0, a, n), &s.narrow(0, a, n)).expect("shared expert w13 bf16");
-                    let (hq, hs) = super::kern::swiglu_quant_fp8_b16(&gu, m.c.swiglu_limit);
-                    if use_sh_b16 {
-                        super::kern::fp8_gemm_mx_q_bf16_into(&hq, &hs, &sm.w2.w, &sm.w2.s, &ys.narrow(0, a, n));
+                    let w2_lt = sm.w2.k() % 128 == 0 && super::kern::lt_mxfp8_active(n, sm.w2.n(), sm.w2.k(), use_sh_b16);
+                    if w2_lt {
+                        let (hq, hs_lt) = super::kern::swiglu_quant_fp8_b16_lt(&gu, m.c.swiglu_limit);
+                        super::kern::fp8_gemm_mx_q_into_ex(&hq, None, Some(&hs_lt), &sm.w2.w, &sm.w2.s, sm.w2.s_lt.as_ref(), &ys.narrow(0, a, n), use_sh_b16);
                     } else {
-                        super::kern::fp8_gemm_mx_q_into(&hq, &hs, &sm.w2.w, &sm.w2.s, &ys.narrow(0, a, n));
+                        let (hq, hs) = super::kern::swiglu_quant_fp8_b16(&gu, m.c.swiglu_limit);
+                        super::kern::fp8_gemm_mx_q_into_ex(&hq, Some(&hs), None, &sm.w2.w, &sm.w2.s, sm.w2.s_lt.as_ref(), &ys.narrow(0, a, n), use_sh_b16);
                     }
                 } else {
                     let gu = sm.w13.mm_f32_q(&q.narrow(0, a, n), &s.narrow(0, a, n)).expect("shared expert: block-scaled GEMM");
-                    super::kern::fp8_gemm_mx_into(&super::kern::swiglu_quant(&gu, m.c.swiglu_limit), &sm.w2.w, &sm.w2.s, &ys.narrow(0, a, n));
+                    let (hq, hs) = super::kern::act_quant_fp8(&super::kern::swiglu_quant(&gu, m.c.swiglu_limit));
+                    super::kern::fp8_gemm_mx_q_into_ex(&hq, Some(&hs), None, &sm.w2.w, &sm.w2.s, sm.w2.s_lt.as_ref(), &ys.narrow(0, a, n), false);
                 }
             });
         };
@@ -636,11 +639,33 @@ pub(super) fn quant_fp8_blocks(w: &Tensor) -> Fp8W {
     let e = ops::log2_ceil(&(amax * (1.0 / 448.0)));
     let q = (&wf / ops::pow2(&e)).clamp(-448.0, 448.0).to_kind(Kind::Float8e4m3fn).view_dtype(Kind::Uint8).view([n, k]).contiguous();
     let s = (e + 127).clamp(0, 254).to_kind(Kind::Uint8).view([n / 32, k / 32]).contiguous();
-    Fp8W { w: q, s, fp4: None }
+    Fp8W { w: q, s, s_lt: None, fp4: None }
 }
 impl Fp8W {
     pub fn k(&self) -> i64 { self.w.size()[1] }
     pub fn n(&self) -> i64 { self.fp4.as_ref().map_or_else(|| self.w.size()[0], |q| q.n) }
+    /// Pre-swizzle static 32x32 block scales into cuBLASLt 128x4 layout (replaces per-GEMM weight scale swizzle).
+    pub(super) fn preswizzle_lt(&mut self) -> i64 {
+        if self.fp4.is_some() || self.s_lt.is_some() || self.w.dim() != 2 { return 0; }
+        let (n, k) = (self.w.size()[0], self.w.size()[1]);
+        if let Some(t) = super::kern::preswizzle_fp8_ws(&self.s, n, k) {
+            let bytes = t.numel() as i64;
+            self.s_lt = Some(t);
+            return bytes;
+        }
+        0
+    }
+    /// Pre-swizzle grouped static 32x32 block scales (`wo_a`) into cuBLASLt grouped 128x4 layout.
+    pub(super) fn preswizzle_lt_grouped(&mut self, n_per_group: i64, groups: i64) -> i64 {
+        if self.fp4.is_some() || self.s_lt.is_some() || self.w.dim() != 2 { return 0; }
+        let k = self.w.size()[1];
+        if let Some(t) = super::kern::preswizzle_fp8_ws_grouped(&self.s, n_per_group, k, groups) {
+            let bytes = t.numel() as i64;
+            self.s_lt = Some(t);
+            return bytes;
+        }
+        0
+    }
     /// Convert this weight in place to packed MXFP4 (E2M1 + UE8M0 per 32) for L2 draft layers, dropping FP8 storage.
     /// Returns bytes saved (`> 0`) if converted.
     pub(super) fn quantize_fp4(&mut self) -> i64 {
@@ -653,6 +678,7 @@ impl Fp8W {
         let dev = self.w.device();
         self.w = Tensor::empty([0], (Kind::Uint8, dev));
         self.s = Tensor::empty([0], (Kind::Uint8, dev));
+        self.s_lt = None;
         self.fp4 = Some(q4);
         old_bytes - new_bytes
     }
@@ -673,13 +699,16 @@ impl Fp8W {
         let y = if !gemv_on() { xq().matmul(&self.dequant().tr()) }
                 else if mx_gemv_ok(m, k, self.n()) { super::kern::fp8_gemv_mx_bf16(&x2, &self.w, &self.s) }
                 else if m <= 8 { bf16(super::kern::fp8_gemv(&xq(), &self.w, &self.s)) }
-                else if m > 64 && moe_mx_on() && k % 64 == 0 { super::kern::fp8_gemm_mx_bf16(&x2, &self.w, &self.s) }
+                else if m > 64 && moe_mx_on() && k % 64 == 0 {
+                    let (q, s) = super::kern::act_quant_fp8(&x2);
+                    super::kern::fp8_gemm_mx_q_ex(&q, Some(&s), None, &self.w, &self.s, self.s_lt.as_ref(), true)
+                }
                 else { bf16(super::kern::fp8_mm(&xq(), &self.w, &self.s)) };
         *shape.last_mut().unwrap() = self.n();
         y.reshape(shape.as_slice())
     }
     /// Rows [r0, r0 + n) (multiples of 32) as a view.
-    pub fn rows(&self, r0: i64, n: i64) -> Fp8W { Fp8W { w: self.w.narrow(0, r0, n), s: self.s.narrow(0, r0 / 32, n / 32), fp4: None } }
+    pub fn rows(&self, r0: i64, n: i64) -> Fp8W { Fp8W { w: self.w.narrow(0, r0, n), s: self.s.narrow(0, r0 / 32, n / 32), s_lt: None, fp4: None } }
     /// x [m, k] BF16 (not quantized: products with the FP8 weight are exact either way) -> FP32 [m, n].
     pub fn mm_raw(&self, x: &Tensor) -> Tensor {
         let x = x.to_kind(Kind::BFloat16).contiguous();
@@ -696,7 +725,7 @@ impl Fp8W {
             return Some(super::kern::fp8_gemv_mx_q(xq, xs, &self.w, &self.s, false));
         }
         (m > 64 && moe_mx_on() && k % 64 == 0)
-            .then(|| super::kern::fp8_gemm_mx_q(xq, xs, &self.w, &self.s))
+            .then(|| super::kern::fp8_gemm_mx_q_ex(xq, Some(xs), None, &self.w, &self.s, self.s_lt.as_ref(), false))
     }
     /// `mm_f32_q` rounded to BF16 in the GEMM's epilogue (bitwise bf16(mm_f32_q)): no FP32 rows written and read back.
     pub fn mm_bf16_q(&self, xq: &Tensor, xs: &Tensor) -> Option<Tensor> {
@@ -722,7 +751,16 @@ impl Fp8W {
             return Some(super::kern::fp8_gemv_mx_q(xq, xs, &self.w, &self.s, true));
         }
         (m > 64 && moe_mx_on() && k % 64 == 0)
-            .then(|| super::kern::fp8_gemm_mx_q_bf16(xq, xs, &self.w, &self.s))
+            .then(|| super::kern::fp8_gemm_mx_q_ex(xq, Some(xs), None, &self.w, &self.s, self.s_lt.as_ref(), true))
+    }
+    /// Zero-swizzle cuBLASLt MXFP8 GEMM taking activation scales already in cuBLASLt 128x4 layout.
+    /// Caller must verify `kern::lt_mxfp8_active(m, self.n(), k, true)` first.
+    pub fn mm_bf16_q_swz(&self, xq: &Tensor, xs_swz: &Tensor) -> Tensor {
+        super::kern::fp8_gemm_mx_q_ex(xq, None, Some(xs_swz), &self.w, &self.s, self.s_lt.as_ref(), true)
+    }
+    /// `mm_bf16_q_swz` writing directly into `out` `[m, n]` BF16.
+    pub fn mm_bf16_q_swz_into(&self, xq: &Tensor, xs_swz: &Tensor, out: &Tensor) {
+        super::kern::fp8_gemm_mx_q_into_ex(xq, None, Some(xs_swz), &self.w, &self.s, self.s_lt.as_ref(), out, true);
     }
     /// x [m, k] BF16 -> act_quant(x) . W^T FP32 [m, n] (no output rounding: TP partial sums). The MMA paths quantize
     /// inside; act_quant is idempotent, so an already quantized x gives the same result.
@@ -734,7 +772,10 @@ impl Fp8W {
         let xq = || super::kern::act_quant(x);
         if gemv_on() && mx_gemv_ok(m, k, self.n()) { super::kern::fp8_gemv_mx(x, &self.w, &self.s) }
         else if gemv_on() && m <= 8 { super::kern::fp8_gemv(&xq(), &self.w, &self.s) }
-        else if gemv_on() && m > 64 && moe_mx_on() && k % 64 == 0 { super::kern::fp8_gemm_mx(x, &self.w, &self.s) }
+        else if gemv_on() && m > 64 && moe_mx_on() && k % 64 == 0 {
+            let (q, s) = super::kern::act_quant_fp8(x);
+            super::kern::fp8_gemm_mx_q_ex(&q, Some(&s), None, &self.w, &self.s, self.s_lt.as_ref(), false)
+        }
         else if gemv_on() { super::kern::fp8_mm(&xq(), &self.w, &self.s) }
         else { xq().to_kind(Kind::Float).matmul(&self.dequant().to_kind(Kind::Float).tr()) }
     }
@@ -1140,7 +1181,7 @@ impl Model {
                 let qs_all = sp_ag(&pad0(&layer.attn.wq_b.s, max_q_rows / 32), nw_i * (max_q_rows / 32)).view([nw_i, max_q_rows / 32, c.q_lora / 32]);
                 let qw_parts: Vec<Tensor> = (0..nw).map(|r| qw_all.select(0, r as i64).narrow(0, 0, hls[r] * hd)).collect();
                 let qs_parts: Vec<Tensor> = (0..nw).map(|r| qs_all.select(0, r as i64).narrow(0, 0, hls[r] * hd / 32)).collect();
-                let wq_b_full = Fp8W { w: Tensor::cat(&qw_parts, 0).contiguous(), s: Tensor::cat(&qs_parts, 0).contiguous(), fp4: None };
+                let wq_b_full = Fp8W { w: Tensor::cat(&qw_parts, 0).contiguous(), s: Tensor::cat(&qs_parts, 0).contiguous(), s_lt: None, fp4: None };
                 drop((qw_all, qs_all, qw_parts, qs_parts));
                 // Reuse wq_b_full as zero-copy view for decode local shard (frees old local shard)
                 layer.attn.wq_b = wq_b_full.rows(my_h0 * hd, (my_h1 - my_h0) * hd);
@@ -1151,7 +1192,7 @@ impl Model {
                 let as_all = sp_ag(&pad0(&layer.attn.wo_a.s, max_a_rows / 32), nw_i * (max_a_rows / 32)).view([nw_i, max_a_rows / 32, ak / 32]);
                 let aw_parts: Vec<Tensor> = (0..nw).map(|r| aw_all.select(0, r as i64).narrow(0, 0, gls[r] * c.o_lora)).collect();
                 let as_parts: Vec<Tensor> = (0..nw).map(|r| as_all.select(0, r as i64).narrow(0, 0, gls[r] * c.o_lora / 32)).collect();
-                let wo_a_full = Fp8W { w: Tensor::cat(&aw_parts, 0).contiguous(), s: Tensor::cat(&as_parts, 0).contiguous(), fp4: None };
+                let wo_a_full = Fp8W { w: Tensor::cat(&aw_parts, 0).contiguous(), s: Tensor::cat(&as_parts, 0).contiguous(), s_lt: None, fp4: None };
                 drop((aw_all, as_all, aw_parts, as_parts));
                 layer.attn.wo_a = wo_a_full.rows(sp.g0 * c.o_lora, my_gl * c.o_lora);
 
@@ -1160,7 +1201,7 @@ impl Model {
                 let bs_all = sp_ag(&pad1(&layer.attn.wo_b.s, max_b_cols / 32), nw_i * (c.dim / 32)).view([nw_i, c.dim / 32, max_b_cols / 32]);
                 let bw_parts: Vec<Tensor> = (0..nw).map(|r| bw_all.select(0, r as i64).narrow(1, 0, gls[r] * c.o_lora)).collect();
                 let bs_parts: Vec<Tensor> = (0..nw).map(|r| bs_all.select(0, r as i64).narrow(1, 0, gls[r] * c.o_lora / 32)).collect();
-                let wo_b_full = Fp8W { w: Tensor::cat(&bw_parts, 1).contiguous(), s: Tensor::cat(&bs_parts, 1).contiguous(), fp4: None };
+                let wo_b_full = Fp8W { w: Tensor::cat(&bw_parts, 1).contiguous(), s: Tensor::cat(&bs_parts, 1).contiguous(), s_lt: None, fp4: None };
                 drop((bw_all, bs_all, bw_parts, bs_parts));
 
                 // sink: [h_local] Float -> [n_heads] Float
@@ -1200,12 +1241,13 @@ impl Model {
                 let mut peers = Vec::with_capacity(nw);
                 for r in 0..nw {
                     if r == sp.rank {
-                        peers.push(Fp8W { w: wb.w.shallow_clone(), s: wb.s.shallow_clone(), fp4: None });
+                        peers.push(Fp8W { w: wb.w.shallow_clone(), s: wb.s.shallow_clone(), s_lt: None, fp4: None });
                     } else {
                         let kr = gls[r] * c.o_lora;
                         peers.push(Fp8W {
                             w: w_all.select(0, r as i64).narrow(1, 0, kr).contiguous(),
                             s: s_all.select(0, r as i64).narrow(1, 0, kr / 32).contiguous(),
+                            s_lt: None,
                             fp4: None,
                         });
                     }
@@ -1313,6 +1355,34 @@ impl Model {
                     }
                 }
             }
+            // Pre-swizzle static encoder FP8 weight scales once into cuBLASLt 128x4 layout (~85 MiB/rank, 0 runtime swizzle).
+            if std::env::var("DS41_PF_LT_MX").map_or(true, |v| v != "0") {
+                let enc = (c.n_layers / 2).min(layers.len());
+                let mut swz_bytes = 0i64;
+                for l in &mut layers[..enc] {
+                    swz_bytes += l.attn.qakv.preswizzle_lt();
+                    if let Some(toa) = &mut l.attn.toa {
+                        swz_bytes += toa.wq_b.preswizzle_lt();
+                        swz_bytes += toa.wo_a.preswizzle_lt_grouped(c.o_lora, c.o_groups);
+                        swz_bytes += toa.wo_b.preswizzle_lt();
+                    } else {
+                        swz_bytes += l.attn.wq_b.preswizzle_lt();
+                        let gloc = l.attn.wo_a.n() / c.o_lora;
+                        if gloc > 0 { swz_bytes += l.attn.wo_a.preswizzle_lt_grouped(c.o_lora, gloc); }
+                        swz_bytes += l.attn.wo_b.preswizzle_lt();
+                        if let Some(peers) = &mut l.attn.wo_b_peers {
+                            for p in peers { swz_bytes += p.preswizzle_lt(); }
+                        }
+                    }
+                    swz_bytes += l.moe.shared.w13.preswizzle_lt();
+                    swz_bytes += l.moe.shared.w2.preswizzle_lt();
+                    if let Some(ix) = &mut l.attn.idx { swz_bytes += ix.wq_b.preswizzle_lt(); }
+                    if let Some(eg) = &mut l.engram { swz_bytes += eg.full.preswizzle_lt(); }
+                }
+                if sp.rank == 0 && swz_bytes > 0 {
+                    eprintln!("[ds41] pre-swizzled encoder LT weight scales ({:.1} MiB, {enc} layers)", swz_bytes as f64 / (1024.0 * 1024.0));
+                }
+            }
         }
         let model = Model { c, sp, ck, tables, dev, embed, head, norm, layers, hash, fp4, graph: std::cell::RefCell::new(HashMap::new()), graph_clock: std::cell::Cell::new(0), mtp, head8, head4,
                 head_c12, head_c6, head_ws: std::cell::RefCell::new(None),
@@ -1389,17 +1459,17 @@ impl Model {
     }
 
     pub(super) fn fp8(ck: &Checkpoint, name: &str) -> Fp8W {
-        Fp8W { w: ck.get(&format!("{name}.weight"), Kind::Uint8), s: ck.get(&format!("{name}.scale"), Kind::Uint8), fp4: None }
+        Fp8W { w: ck.get(&format!("{name}.weight"), Kind::Uint8), s: ck.get(&format!("{name}.scale"), Kind::Uint8), s_lt: None, fp4: None }
     }
     /// FP8 rows [r0, r0+n) (multiples of 32).
     fn fp8_rows(ck: &Checkpoint, name: &str, r0: i64, n: i64) -> Fp8W {
         assert!(r0 % 32 == 0 && n % 32 == 0);
-        Fp8W { w: ck.rows(&format!("{name}.weight"), r0, n, Kind::Uint8), s: ck.rows(&format!("{name}.scale"), r0 / 32, n / 32, Kind::Uint8), fp4: None }
+        Fp8W { w: ck.rows(&format!("{name}.weight"), r0, n, Kind::Uint8), s: ck.rows(&format!("{name}.scale"), r0 / 32, n / 32, Kind::Uint8), s_lt: None, fp4: None }
     }
     /// FP8 columns [c0, c0+n) (multiples of 32).
     fn fp8_cols(ck: &Checkpoint, name: &str, c0: i64, n: i64) -> Fp8W {
         assert!(c0 % 32 == 0 && n % 32 == 0);
-        Fp8W { w: ck.cols(&format!("{name}.weight"), c0, n, Kind::Uint8), s: ck.cols(&format!("{name}.scale"), c0 / 32, n / 32, Kind::Uint8), fp4: None }
+        Fp8W { w: ck.cols(&format!("{name}.weight"), c0, n, Kind::Uint8), s: ck.cols(&format!("{name}.scale"), c0 / 32, n / 32, Kind::Uint8), s_lt: None, fp4: None }
     }
 
     pub(crate) fn load_layer(ck: &Checkpoint, c: &Cfg, sp: &Split, l: usize, fp4: &Tensor) -> Layer {
@@ -1451,7 +1521,7 @@ impl Model {
              Tensor::cat(&[&wq_a0.s, &wkv0.s, &Tensor::zeros([pad / 32, k / 32], (Kind::Uint8, ck.dev))], 0))
         } else { (Tensor::cat(&[&wq_a0.w, &wkv0.w], 0), Tensor::cat(&[&wq_a0.s, &wkv0.s], 0)) };
         drop((wq_a0, wkv0));
-        let qpad = Fp8W { w: qw, s: qs, fp4: None };
+        let qpad = Fp8W { w: qw, s: qs, s_lt: None, fp4: None };
         let qakv_mine = (blk < nq).then(|| {
             let part = crate::tp::Part::of(nq / 32, sp.rank, sp.world, 0);
             assert_eq!(part.start * 32, sp.rank as i64 * blk, "qakv share layout");
@@ -1503,7 +1573,7 @@ impl Model {
             experts
         };
         let (w1, w3) = (Self::fp8_rows(ck, &format!("{f}.shared_experts.w1"), i0, il), Self::fp8_rows(ck, &format!("{f}.shared_experts.w3"), i0, il));
-        let w13 = Fp8W { w: Tensor::cat(&[&w1.w, &w3.w], 0), s: Tensor::cat(&[&w1.s, &w3.s], 0), fp4: None };
+        let w13 = Fp8W { w: Tensor::cat(&[&w1.w, &w3.w], 0), s: Tensor::cat(&[&w1.s, &w3.s], 0), s_lt: None, fp4: None };
         drop((w1, w3));
         let shared = Mlp {
             w1: w13.rows(0, il),
@@ -4305,6 +4375,17 @@ impl Model {
             super::kern::rms_norm_cl_q8(&x.narrow(0, 0, nr), ln, eps, None, l, want_y)
         }
     }
+    fn sp_z_q8_lt(&self, ln: &Tensor, x: &Tensor, nr: i64, off: i64, want_y: bool) -> Option<(Option<Tensor>, Tensor, Tensor)> {
+        if !ops_fused() || x.kind() != Kind::BFloat16 || ln.kind() != Kind::BFloat16 { return None; }
+        let eps = self.c.norm_eps;
+        let l = x.size()[0];
+        if let Some(c) = crate::ablate::clamp() {
+            let a = c.norm_args_off(ln, nr, off)?;
+            super::kern::rms_norm_cl_q8_lt(&x.narrow(0, 0, nr), ln, eps, Some(&a), l, want_y)
+        } else {
+            super::kern::rms_norm_cl_q8_lt(&x.narrow(0, 0, nr), ln, eps, None, l, want_y)
+        }
+    }
 
     /// After a sequence-parallel encoder with the clamp's count gate: each rank counted its own rows only; gather the
     /// counters of the pass's rows [a, a + n) of every part (a, n, l, lo, nr) back from their owners, so the decoder
@@ -4573,7 +4654,16 @@ impl Model {
                 let (a_pre, a_post, a_comb) = mix_opt.unwrap_or_else(|| prof("hc", || super::kern::hc_mix_as(&hs[b], mix_rows(b), &layer.hc.attn_fn, &layer.hc.attn_scale, &layer.hc.attn_base, c.norm_eps, c.hc_eps, c.hc_iters)).expect("hc_mix_as"));
                 let x = if !self.attn_needs_x(li) && layer.attn.qakv.fp4.is_none() && l > 64 && gemv_on() && moe_mx_on() && !mx_gemv_ok(l, c.dim, layer.attn.qakv.n()) {
                     let hp = prof("hc", || match h_pre_opt { Some(hp) => hp, None => Self::hc_pre(&hs[b], &pms[b]) });
-                    if let Some((_, xq, xs)) = prof("hc", || self.sp_z_q8_ex(&layer.attn_norm, &hp, nr, a + lo, false)) {
+                    if super::kern::lt_mxfp8_active(l, layer.attn.qakv.n(), c.dim, true) {
+                        if let Some((_, xq, xs_lt)) = prof("hc", || self.sp_z_q8_lt(&layer.attn_norm, &hp, nr, a + lo, false)) {
+                            prof("attn.qkv", || layer.attn.qakv.mm_bf16_q_swz(&xq, &xs_lt))
+                        } else if let Some((_, xq, xs)) = prof("hc", || self.sp_z_q8_ex(&layer.attn_norm, &hp, nr, a + lo, false)) {
+                            prof("attn.qkv", || layer.attn.qakv.mm_bf16_q(&xq, &xs).expect("qakv mm_bf16_q"))
+                        } else {
+                            let z = prof("hc", || self.sp_z(&layer.attn_norm, &hp, nr, a + lo));
+                            prof("attn.qkv", || layer.attn.qakv.mm(&z))
+                        }
+                    } else if let Some((_, xq, xs)) = prof("hc", || self.sp_z_q8_ex(&layer.attn_norm, &hp, nr, a + lo, false)) {
                         prof("attn.qkv", || layer.attn.qakv.mm_bf16_q(&xq, &xs).expect("qakv mm_bf16_q"))
                     } else {
                         let z = prof("hc", || self.sp_z(&layer.attn_norm, &hp, nr, a + lo));
@@ -4694,19 +4784,22 @@ impl Model {
                     let residual = hs[b].shallow_clone();
                     let (a_pre, a_post, a_comb) = mix_opt.unwrap_or_else(|| prof("hc", || super::kern::hc_mix_as(&hs[b], mix_rows(b), &layer.hc.attn_fn, &layer.hc.attn_scale, &layer.hc.attn_base, c.norm_eps, c.hc_eps, c.hc_iters)).expect("hc_mix_as"));
                     let hp = prof("hc", || match h_pre_opt { Some(hp) => hp, None => Self::hc_pre(&hs[b], &pms[b]) });
-                    let (qakv_loc, z_opt) = if !need_comp && !need_idx && a_mod.qakv.fp4.is_none() && !mx_gemv_ok(l, c.dim, a_mod.qakv.n()) {
-                        if let Some((_, xq, xs)) = prof("hc", || self.sp_z_q8_ex(&layer.attn_norm, &hp, nr, a + lo, false)) {
-                            (prof("attn.qkv", || a_mod.qakv.mm_bf16_q(&xq, &xs).expect("toa qakv mm_bf16_q")), None)
+                    let want_z = need_comp || need_idx;
+                    let (qakv_loc, z_opt) = if a_mod.qakv.fp4.is_none() && !mx_gemv_ok(l, c.dim, a_mod.qakv.n()) {
+                        if super::kern::lt_mxfp8_active(l, a_mod.qakv.n(), c.dim, true) {
+                            if let Some((z, xq, xs_lt)) = prof("hc", || self.sp_z_q8_lt(&layer.attn_norm, &hp, nr, a + lo, want_z)) {
+                                (prof("attn.qkv", || a_mod.qakv.mm_bf16_q_swz(&xq, &xs_lt)), z)
+                            } else if let Some((z, xq, xs)) = prof("hc", || self.sp_z_q8_ex(&layer.attn_norm, &hp, nr, a + lo, want_z)) {
+                                (prof("attn.qkv", || a_mod.qakv.mm_bf16_q(&xq, &xs).expect("toa qakv mm_bf16_q")), z)
+                            } else {
+                                let z = prof("hc", || self.sp_z(&layer.attn_norm, &hp, nr, a + lo));
+                                (prof("attn.qkv", || a_mod.qakv.mm(&z)), want_z.then_some(z))
+                            }
+                        } else if let Some((z, xq, xs)) = prof("hc", || self.sp_z_q8_ex(&layer.attn_norm, &hp, nr, a + lo, want_z)) {
+                            (prof("attn.qkv", || a_mod.qakv.mm_bf16_q(&xq, &xs).expect("toa qakv mm_bf16_q")), z)
                         } else {
                             let z = prof("hc", || self.sp_z(&layer.attn_norm, &hp, nr, a + lo));
-                            (prof("attn.qkv", || a_mod.qakv.mm(&z)), None)
-                        }
-                    } else if a_mod.qakv.fp4.is_none() && !mx_gemv_ok(l, c.dim, a_mod.qakv.n()) {
-                        if let Some((Some(z), xq, xs)) = prof("hc", || self.sp_z_q8_ex(&layer.attn_norm, &hp, nr, a + lo, true)) {
-                            (prof("attn.qkv", || a_mod.qakv.mm_bf16_q(&xq, &xs).expect("toa qakv mm_bf16_q")), Some(z))
-                        } else {
-                            let z = prof("hc", || self.sp_z(&layer.attn_norm, &hp, nr, a + lo));
-                            (prof("attn.qkv", || a_mod.qakv.mm(&z)), Some(z))
+                            (prof("attn.qkv", || a_mod.qakv.mm(&z)), want_z.then_some(z))
                         }
                     } else {
                         let z = prof("hc", || self.sp_z(&layer.attn_norm, &hp, nr, a + lo));
@@ -4755,23 +4848,49 @@ impl Model {
                     let pos_loc = poss[b].narrow(0, lo, nr);
                     let (pg_kv, pg_comp, qakv_loc, wp_loc, residual, a_pre, a_post, a_comb) = fronts[b].take().unwrap();
                     // Overlap 64-head wq_b (+ indexer q_idx) on local nr tokens while pg_kv / pg_comp fly over RDMA!
-                    let (qr_loc, q_loc) = prof("attn.qkv", || {
+                    // Zero-copy strided q_norm + direct LT 128x4 scale quant eliminates .contiguous(), qr BF16 write,
+                    // act_quant_fp8, and cuBLASLt B_SCALE swizzle (shared with ix.wq_b when need_idx is true).
+                    let wqb_lt = ops_fused() && toa.wq_b.fp4.is_none() && super::kern::lt_mxfp8_active(nr, toa.wq_b.n(), c.q_lora, true);
+                    let ix_lt = need_idx && wqb_lt && a_mod.idx.as_ref().is_some_and(|ix| ix.wq_b.fp4.is_none() && super::kern::lt_mxfp8_active(nr, ix.wq_b.n(), c.q_lora, true));
+                    let (qr_opt, qq_swz_opt, q_loc) = prof("attn.qkv", || {
                         let q_slice = qakv_loc.narrow(0, 0, nr).narrow(1, 0, c.q_lora);
+                        if wqb_lt {
+                            if let Some((qr_o, qq, qs_lt)) = super::kern::rms_norm_cl_q8_lt(&q_slice, &a_mod.q_norm, c.norm_eps, None, nr, need_idx && !ix_lt) {
+                                let qp = toa.wq_b.mm_bf16_q_swz(&qq, &qs_lt);
+                                let q = rot_mut(qp.view([nr, c.n_heads, c.head_dim]), &a_mod.rope, &pos_loc, c.rope_dim, false);
+                                return (qr_o, ix_lt.then_some((qq, qs_lt)), q);
+                            }
+                        }
+                        if ops_fused() && toa.wq_b.fp4.is_none() && !mx_gemv_ok(nr, c.q_lora, toa.wq_b.n()) {
+                            if let Some((qr_o, qq, qs)) = super::kern::rms_norm_cl_q8(&q_slice, &a_mod.q_norm, c.norm_eps, None, nr, need_idx) {
+                                let qp = toa.wq_b.mm_bf16_q(&qq, &qs).expect("toa wq_b mm_bf16_q");
+                                let q = rot_mut(qp.view([nr, c.n_heads, c.head_dim]), &a_mod.rope, &pos_loc, c.rope_dim, false);
+                                return (qr_o, None, q);
+                            }
+                        }
                         let qr = rmsn(&q_slice, &a_mod.q_norm, c.norm_eps);
                         let qp = toa.wq_b.mm(&qr);
                         let q = rot_mut(qp.view([nr, c.n_heads, c.head_dim]), &a_mod.rope, &pos_loc, c.rope_dim, false);
-                        (qr, q)
+                        (Some(qr), None, q)
                     });
                     drop(qakv_loc);
                     let q_idx_opt = if need_idx {
                         let ix = a_mod.idx.as_ref().unwrap();
-                        Some(prof("attn.indexer", || self.pack_index_q(rot_mut(ix.wq_b.mm(&qr_loc).view([nr, c.index_heads, c.index_dim]), &a_mod.rope, &pos_loc, c.rope_dim, false))))
+                        Some(prof("attn.indexer", || {
+                            let iqp = if let Some((ref qq, ref qs_lt)) = qq_swz_opt {
+                                ix.wq_b.mm_bf16_q_swz(qq, qs_lt)
+                            } else {
+                                ix.wq_b.mm(qr_opt.as_ref().unwrap())
+                            };
+                            self.pack_index_q(rot_mut(iqp.view([nr, c.index_heads, c.index_dim]), &a_mod.rope, &pos_loc, c.rope_dim, false))
+                        }))
                     } else { None };
+                    drop(qq_swz_opt);
                     let kv_all = pg_kv.finish();
                     if need_comp {
                         let comp_all = pg_comp.unwrap().finish();
                         shs[b].comp_in = Some(comp_all);
-                        prof("attn.compress", || self.compress(layer, &kv_all, seq, starts[b], &qr_loc, &mut shs[b]));
+                        prof("attn.compress", || self.compress(layer, &kv_all, seq, starts[b], qr_opt.as_ref().unwrap_or(&kv_all), &mut shs[b]));
                     }
                     let (ckv, ci) = if ratio > 0 {
                         let src = c.kv_source_of(li).expect("compressed layer without KV source");
@@ -4797,22 +4916,54 @@ impl Model {
                     } else {
                         (None, Tensor::empty([nr, 0], (Kind::Int64, self.dev)))
                     };
-                    drop((qr_loc, q_idx_opt, wp_loc));
+                    drop((qr_opt, q_idx_opt, wp_loc));
                     let w_all = c.n_heads * c.head_dim;
                     let oq = Tensor::empty([nr, w_all], (Kind::Uint8, self.dev));
-                    let os = Tensor::empty([nr, w_all / 32], (Kind::Uint8, self.dev));
-                    let ok = prof("attn.sparse", || {
-                        super::kern::sparse_attn_into_raq_q8(&q_loc, [Some(&seq.win[li]), Some(&kv_all), ckv.as_ref()], Some((c.window, starts[b], &pos_loc)), shs[b].win_lo, &ci, &toa.sink, scale, &oq, &os, &pos_loc, a_mod.rope.freqs())
-                    });
-                    assert!(ok, "TOA sparse_attn_into_raq_q8 failed (H={}, nr={nr})", c.n_heads);
-                    self.attn_commit(layer, seq, &kv_all, &poss[b], starts[b]);
-                    drop((q_loc, kv_all, ckv, ci));
-                    let (woa_q, woa_s) = prof("attn.out", || {
-                        super::kern::fp8_gemm_mx_grouped_q8_pad(&oq, &os, &toa.wo_a.w, &toa.wo_a.s, c.o_lora, c.o_groups, l, c.o_groups * c.o_lora).expect("toa wo_a grouped_q8")
-                    });
-                    drop((oq, os));
-                    let y_loc = prof("attn.out", || toa.wo_b.mm_bf16_q(&woa_q, &woa_s).expect("toa wo_b mm_bf16_q"));
-                    drop((woa_q, woa_s));
+                    let woa_lt = toa.wo_b.fp4.is_none()
+                        && super::kern::lt_mxfp8_grouped_q8_active(nr, c.o_lora, toa.wo_a.k(), c.o_groups)
+                        && super::kern::lt_mxfp8_active(nr, toa.wo_b.n(), toa.wo_b.k(), true);
+                    let os_lt_opt = if woa_lt {
+                        let os_lt = Tensor::empty([c.o_groups * ((nr + 127) & !127) * (toa.wo_a.k() / 32)], (Kind::Uint8, self.dev));
+                        let ok = prof("attn.sparse", || {
+                            super::kern::sparse_attn_into_raq_q8_lt(&q_loc, [Some(&seq.win[li]), Some(&kv_all), ckv.as_ref()], Some((c.window, starts[b], &pos_loc)), shs[b].win_lo, &ci, &toa.sink, scale, &oq, &os_lt, &pos_loc, a_mod.rope.freqs())
+                        });
+                        ok.then_some(os_lt)
+                    } else { None };
+                    let y_loc = if let Some(os_lt) = os_lt_opt {
+                        self.attn_commit(layer, seq, &kv_all, &poss[b], starts[b]);
+                        drop((q_loc, kv_all, ckv, ci));
+                        let (woa_q, woa_s_lt) = prof("attn.out", || {
+                            super::kern::fp8_gemm_mx_grouped_q8_swz_out(&oq, None, Some(&os_lt), &toa.wo_a.w, &toa.wo_a.s, toa.wo_a.s_lt.as_ref(), c.o_lora, c.o_groups).expect("toa wo_a grouped_q8_swz")
+                        });
+                        drop((oq, os_lt));
+                        let y = prof("attn.out", || {
+                            if nr == l {
+                                toa.wo_b.mm_bf16_q_swz(&woa_q, &woa_s_lt)
+                            } else {
+                                let out = Tensor::empty([l, c.dim], (Kind::BFloat16, self.dev));
+                                toa.wo_b.mm_bf16_q_swz_into(&woa_q, &woa_s_lt, &out.narrow(0, 0, nr));
+                                let _ = out.narrow(0, nr, l - nr).zero_();
+                                out
+                            }
+                        });
+                        drop((woa_q, woa_s_lt));
+                        y
+                    } else {
+                        let os = Tensor::empty([nr, w_all / 32], (Kind::Uint8, self.dev));
+                        let ok = prof("attn.sparse", || {
+                            super::kern::sparse_attn_into_raq_q8(&q_loc, [Some(&seq.win[li]), Some(&kv_all), ckv.as_ref()], Some((c.window, starts[b], &pos_loc)), shs[b].win_lo, &ci, &toa.sink, scale, &oq, &os, &pos_loc, a_mod.rope.freqs())
+                        });
+                        assert!(ok, "TOA sparse_attn_into_raq_q8 failed (H={}, nr={nr})", c.n_heads);
+                        self.attn_commit(layer, seq, &kv_all, &poss[b], starts[b]);
+                        drop((q_loc, kv_all, ckv, ci));
+                        let (woa_q, woa_s) = prof("attn.out", || {
+                            super::kern::fp8_gemm_mx_grouped_q8_pad(&oq, &os, &toa.wo_a.w, &toa.wo_a.s, c.o_lora, c.o_groups, l, c.o_groups * c.o_lora).expect("toa wo_a grouped_q8")
+                        });
+                        drop((oq, os));
+                        let y = prof("attn.out", || toa.wo_b.mm_bf16_q(&woa_q, &woa_s).expect("toa wo_b mm_bf16_q"));
+                        drop((woa_q, woa_s));
+                        y
+                    };
                     if front_pipe && b + 1 < np {
                         fronts[b + 1] = Some(run_front_toa(b + 1, &mut hs, &mut pms, &mut pending));
                     }
@@ -5569,39 +5720,67 @@ impl Model {
             (rmsn(&proj, &cm.norm, c.norm_eps), start)
         } else {
             let hd = c.head_dim;
-            let (kv, sc) = (proj.narrow(1, 0, hd), proj.narrow(1, hd, hd));
-            let (ks, ss) = seq.cstate.get_mut(&l).unwrap();
-            // rows of positions [gs*ratio, start+t): the open group's earlier slots from the state, then the chunk
             let gs = start / ratio;
             let pre = start - gs * ratio;
-            let kv_all = Tensor::cat(&[ks.narrow(0, 0, pre), kv], 0);
-            let sc_all = Tensor::cat(&[ss.narrow(0, 0, pre), sc], 0);
-            seq.comp_log.insert(l, (kv_all.shallow_clone(), sc_all.shallow_clone(), gs * ratio));
-            // checkpoint positions inside the chunk: the open group a chunk ending there leaves
-            for p in seq.ck_req.clone() {
-                if p > start && p <= start + t {
-                    let (ks, ss) = seq.cstate.get(&l).unwrap();
-                    let (kp, sp) = (ks.copy(), ss.copy());
-                    let r = p % ratio;
-                    if r > 0 {
-                        let _ = kp.narrow(0, 0, r).copy_(&kv_all.narrow(0, p - r - gs * ratio, r));
-                        let _ = sp.narrow(0, 0, r).copy_(&sc_all.narrow(0, p - r - gs * ratio, r));
+            if ratio == 2 && pre == 0 && t > 64 && ops_fused() && proj.is_contiguous() && proj.kind() == Kind::Float && hd % 4 == 0 {
+                // Fused ratio-2 compressor pool (L0 0-ULP): eliminates two non-contiguous k_strided_copy passes
+                // plus k_softmax_small/mul/sum/bf16 on prefill parts (`pre == 0`, no spec rollback possible).
+                for p in seq.ck_req.clone() {
+                    if p > start && p <= start + t {
+                        let (ks, ss) = seq.cstate.get(&l).unwrap();
+                        let (kp, sp) = (ks.copy(), ss.copy());
+                        let r = p % 2;
+                        if r > 0 {
+                            let row = p - r - start;
+                            let _ = kp.narrow(0, 0, 1).copy_(&proj.narrow(0, row, 1).narrow(1, 0, hd));
+                            let _ = sp.narrow(0, 0, 1).copy_(&proj.narrow(0, row, 1).narrow(1, hd, hd));
+                        }
+                        seq.ck_cap.entry(p).or_default().cs.insert(l, (kp, sp));
                     }
-                    seq.ck_cap.entry(p).or_default().cs.insert(l, (kp, sp));
                 }
+                let ng = t / 2;
+                let rem = t - ng * 2;
+                if rem > 0 {
+                    let (ks, ss) = seq.cstate.get_mut(&l).unwrap();
+                    let _ = ks.narrow(0, 0, 1).copy_(&proj.narrow(0, ng * 2, 1).narrow(1, 0, hd));
+                    let _ = ss.narrow(0, 0, 1).copy_(&proj.narrow(0, ng * 2, 1).narrow(1, hd, hd));
+                }
+                if ng == 0 { return; }
+                let lat_b16 = super::kern::comp_ratio2_pool(&proj, ng, hd);
+                (rmsn(&lat_b16, &cm.norm, c.norm_eps), gs)
+            } else {
+                let (kv, sc) = (proj.narrow(1, 0, hd), proj.narrow(1, hd, hd));
+                let (ks, ss) = seq.cstate.get_mut(&l).unwrap();
+                // rows of positions [gs*ratio, start+t): the open group's earlier slots from the state, then the chunk
+                let kv_all = Tensor::cat(&[ks.narrow(0, 0, pre), kv], 0);
+                let sc_all = Tensor::cat(&[ss.narrow(0, 0, pre), sc], 0);
+                seq.comp_log.insert(l, (kv_all.shallow_clone(), sc_all.shallow_clone(), gs * ratio));
+                // checkpoint positions inside the chunk: the open group a chunk ending there leaves
+                for p in seq.ck_req.clone() {
+                    if p > start && p <= start + t {
+                        let (ks, ss) = seq.cstate.get(&l).unwrap();
+                        let (kp, sp) = (ks.copy(), ss.copy());
+                        let r = p % ratio;
+                        if r > 0 {
+                            let _ = kp.narrow(0, 0, r).copy_(&kv_all.narrow(0, p - r - gs * ratio, r));
+                            let _ = sp.narrow(0, 0, r).copy_(&sc_all.narrow(0, p - r - gs * ratio, r));
+                        }
+                        seq.ck_cap.entry(p).or_default().cs.insert(l, (kp, sp));
+                    }
+                }
+                let (ks, ss) = seq.cstate.get_mut(&l).unwrap();
+                let ng = (pre + t) / ratio;
+                let rem = pre + t - ng * ratio;
+                if rem > 0 {
+                    let _ = ks.narrow(0, 0, rem).copy_(&kv_all.narrow(0, ng * ratio, rem));
+                    let _ = ss.narrow(0, 0, rem).copy_(&sc_all.narrow(0, ng * ratio, rem));
+                }
+                if ng == 0 { return; }
+                let kvg = kv_all.narrow(0, 0, ng * ratio).view([ng, ratio, c.head_dim]);
+                let scg = sc_all.narrow(0, 0, ng * ratio).view([ng, ratio, c.head_dim]).softmax(1, Kind::Float);
+                let lat = (kvg * scg).sum_dim_intlist([1].as_slice(), false, Kind::Float);
+                (rmsn(&bf16(lat), &cm.norm, c.norm_eps), gs)
             }
-            let (ks, ss) = seq.cstate.get_mut(&l).unwrap();
-            let ng = (pre + t) / ratio;
-            let rem = pre + t - ng * ratio;
-            if rem > 0 {
-                let _ = ks.narrow(0, 0, rem).copy_(&kv_all.narrow(0, ng * ratio, rem));
-                let _ = ss.narrow(0, 0, rem).copy_(&sc_all.narrow(0, ng * ratio, rem));
-            }
-            if ng == 0 { return; }
-            let kvg = kv_all.narrow(0, 0, ng * ratio).view([ng, ratio, c.head_dim]);
-            let scg = sc_all.narrow(0, 0, ng * ratio).view([ng, ratio, c.head_dim]).softmax(1, Kind::Float);
-            let lat = (kvg * scg).sum_dim_intlist([1].as_slice(), false, Kind::Float);
-            (rmsn(&bf16(lat), &cm.norm, c.norm_eps), gs)
         };
         let ng = latent.size()[0];
         if ng == 0 { return; }

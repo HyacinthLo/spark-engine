@@ -1850,7 +1850,8 @@ __global__ __launch_bounds__(256, 2) void sparse_attn_v2_kernel(
     const __nv_bfloat16* __restrict__ q, Pools pl, const int64_t* __restrict__ idx,
     const float* __restrict__ sink, __nv_bfloat16* __restrict__ out,
     int H, int K, float scale, int H_stride, const float* __restrict__ freqs,
-    uint8_t* __restrict__ oq = nullptr, uint8_t* __restrict__ os = nullptr) {
+    uint8_t* __restrict__ oq = nullptr, uint8_t* __restrict__ os = nullptr,
+    int T_rows = 0, int os_lt_mpad = 0) {
   extern __shared__ __align__(16) uint8_t sm[];
   const int hblk = blockIdx.x, tok = blockIdx.y;
   const int h_base = hblk * 16;
@@ -2151,6 +2152,10 @@ __global__ __launch_bounds__(256, 2) void sparse_attn_v2_kernel(
     const int d = p2 * 2;
     const float2 csn = d >= 448 ? reinterpret_cast<const float2*>(freqs)[(long long)tok * 32 + (p2 - 224)] : make_float2(1.f, 0.f);
     const float cs = csn.x, sn = csn.y;
+    // Upper half of sm_cod (bytes [16640, 32768), 16,128 B free after s_out) stages 16*512 B oq + 16*16 B os
+    // for 100% coalesced 16B uint4 global stores (replacing 2B uchar2 uncoalesced stores).
+    uint8_t* s_oq = sm_cod + 16640;
+    uint8_t* s_os = sm_cod + 16640 + 16 * D;
     for (int hh = 0; hh < h_cnt; ++hh) {
       const __nv_bfloat162 b2 = *reinterpret_cast<const __nv_bfloat162*>(s_out + hh * DP + d);
       float v0 = __bfloat162float(__low2bfloat16(b2)), v1 = __bfloat162float(__high2bfloat16(b2));
@@ -2168,12 +2173,48 @@ __global__ __launch_bounds__(256, 2) void sparse_attn_v2_kernel(
       const unsigned eb = raq_scale_eb(am);
       const float sc = __uint_as_float(eb << 23);
       if (oq) {
-        *reinterpret_cast<uchar2*>(oq + ((long long)tok * H_stride + h_base + hh) * D + d) =
-            make_uchar2(raq_byte_one(v0, sc), raq_byte_one(v1, sc));
-        if ((d & 31) == 0) os[((long long)tok * H_stride + h_base + hh) * (D >> 5) + (d >> 5)] = (uint8_t)eb;
+        *reinterpret_cast<uchar2*>(s_oq + hh * D + d) = make_uchar2(raq_byte_one(v0, sc), raq_byte_one(v1, sc));
+        if ((d & 31) == 0) s_os[hh * (D >> 5) + (d >> 5)] = (uint8_t)eb;
       } else {
         *reinterpret_cast<__nv_bfloat162*>(out + ((long long)tok * H_stride + h_base + hh) * D + d) =
             __halves2bfloat162(raq_quant_one(v0, sc), raq_quant_one(v1, sc));
+      }
+    }
+    if (oq) {
+      __syncthreads();
+      const long long oq_row_base = ((long long)tok * H_stride + h_base) * D;
+      for (int i = tid; i < h_cnt * (D / 16); i += 256) {
+        *reinterpret_cast<uint4*>(oq + oq_row_base + (long long)i * 16) = reinterpret_cast<const uint4*>(s_oq)[i];
+      }
+      if (os_lt_mpad > 0) {
+        // Direct cuBLASLt grouped 128x4 scale layout for wo_a (8 heads/group -> K=4096, Kb_quads=32 u32/group/row).
+        // Each CTA covers h_cnt <= 16 heads (<= 2 groups) -> <= 64 uint32_t quads.
+        const int n_q = h_cnt * 4;
+        if (tid < n_q) {
+          const int hh = tid >> 2;
+          const int q4 = tid & 3;
+          const int g_abs = (h_base + hh) >> 3;
+          const int cb = (((h_base + hh) & 7) << 2) + q4;
+          const int rb = tok >> 7;
+          const int inner = ((tok & 31) << 2) | ((tok & 127) >> 5);
+          const long long per_g = (long long)os_lt_mpad * 32LL;
+          uint32_t* os_u32 = reinterpret_cast<uint32_t*>(os);
+          os_u32[g_abs * per_g + ((long long)rb * 32LL + cb) * 128LL + inner] =
+              reinterpret_cast<const uint32_t*>(s_os)[tid];
+          if (tok == T_rows - 1) {
+            for (int pr = T_rows; pr < os_lt_mpad; ++pr) {
+              const int prb = pr >> 7;
+              const int pinner = ((pr & 31) << 2) | ((pr & 127) >> 5);
+              os_u32[g_abs * per_g + ((long long)prb * 32LL + cb) * 128LL + pinner] = 0x7f7f7f7fu;
+            }
+          }
+        }
+      } else {
+        // Row-major coalesced 16B stores (16B per head = 1 uint4 per head).
+        if (tid < h_cnt) {
+          *reinterpret_cast<uint4*>(os + ((long long)tok * H_stride + h_base + tid) * (D >> 5)) =
+              reinterpret_cast<const uint4*>(s_os)[tid];
+        }
       }
     }
   }
@@ -2193,7 +2234,8 @@ static int g_attn_version = 0;
 extern "C" int ds41_attn_version(int v) { g_attn_version = v; return 0; }
 static int sparse_attn_impl(const void* q, const void* a, int na, const void* b, int nb, const void* c, int c_packed, int W, long long start,
                             long long lo, const int64_t* pos, const int64_t* idx, const float* sink, void* out, int T, int H, int K,
-                            float scale, void* ws, const float* freqs, cudaStream_t st, void* oq = nullptr, void* os = nullptr) {
+                            float scale, void* ws, const float* freqs, cudaStream_t st, void* oq = nullptr, void* os = nullptr,
+                            int os_lt_mpad = 0) {
   if (!b) nb = 0;
   if (!c && !b) na = 0x7fffffff;
   if (freqs && !pos) return 1;
@@ -2272,10 +2314,11 @@ static int sparse_attn_impl(const void* q, const void* a, int na, const void* b,
       v2_set = true;
     }
     const dim3 gr((unsigned)((H + 15) / 16), (unsigned)T);
-    if (freqs) pdl_launch((sparse_attn_v2_kernel<true>), gr, dim3(256), kV2Smem, st, Q, pl, idx, sink, O, H, K, scale, H, mode0_freqs, OQ, OS);
-    else pdl_launch((sparse_attn_v2_kernel<false>), gr, dim3(256), kV2Smem, st, Q, pl, idx, sink, O, H, K, scale, H, (const float*)nullptr, (uint8_t*)nullptr, (uint8_t*)nullptr);
+    if (freqs) pdl_launch((sparse_attn_v2_kernel<true>), gr, dim3(256), kV2Smem, st, Q, pl, idx, sink, O, H, K, scale, H, mode0_freqs, OQ, OS, T, os_lt_mpad);
+    else pdl_launch((sparse_attn_v2_kernel<false>), gr, dim3(256), kV2Smem, st, Q, pl, idx, sink, O, H, K, scale, H, (const float*)nullptr, (uint8_t*)nullptr, (uint8_t*)nullptr, 0, 0);
     return (int)cudaGetLastError();
   }
+  if (os_lt_mpad > 0) return 2;
   if (H > 32) return 2;
   static const bool online_h32 = !(std::getenv("DS41_ATTN_H32") && std::getenv("DS41_ATTN_H32")[0] == '0');
   if (H > 24 && S == 1 && use_online && online_h32) {
@@ -2331,7 +2374,14 @@ extern "C" int ds41_sparse_attn_raq(const void* q, const void* a, int na, const 
 extern "C" int ds41_sparse_attn_raq_q8(const void* q, const void* a, int na, const void* b, int nb, const void* c, int c_packed, int W, long long start,
                                        long long lo, const int64_t* pos, const int64_t* idx, const float* sink, const float* freqs, void* oq, void* os,
                                        int T, int H, int K, float scale, void* ws, cudaStream_t st) {
-  return sparse_attn_impl(q, a, na, b, nb, c, c_packed, W, start, lo, pos, idx, sink, nullptr, T, H, K, scale, ws, freqs, st, oq, os);
+  return sparse_attn_impl(q, a, na, b, nb, c, c_packed, W, start, lo, pos, idx, sink, nullptr, T, H, K, scale, ws, freqs, st, oq, os, 0);
+}
+extern "C" int ds41_sparse_attn_raq_q8_lt(const void* q, const void* a, int na, const void* b, int nb, const void* c, int c_packed, int W, long long start,
+                                          long long lo, const int64_t* pos, const int64_t* idx, const float* sink, const float* freqs, void* oq, void* os_lt,
+                                          int T, int H, int K, float scale, cudaStream_t st) {
+  if (!oq || !os_lt || (H & 7) != 0) return 2;
+  const int mpad = (T + 127) & ~127;
+  return sparse_attn_impl(q, a, na, b, nb, c, c_packed, W, start, lo, pos, idx, sink, nullptr, T, H, K, scale, nullptr, freqs, st, oq, os_lt, mpad);
 }
 
 // Several sequences' rows in one launch (decode / verify batches): q / out [T, H, 512] of all rows (sequence s owns rows

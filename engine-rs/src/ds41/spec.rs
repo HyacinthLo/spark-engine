@@ -81,7 +81,7 @@ impl Mtp {
             && layers.iter().all(|l| l.attn.wkv.fp4.is_none() && l.attn.wkv.n() % 32 == 0)).then(|| {
             let ws: Vec<Tensor> = layers.iter().map(|l| l.attn.wkv.w.shallow_clone()).collect();
             let ss: Vec<Tensor> = layers.iter().map(|l| l.attn.wkv.s.shallow_clone()).collect();
-            Fp8W { w: Tensor::cat(&ws, 0).contiguous(), s: Tensor::cat(&ss, 0).contiguous(), fp4: None }
+            Fp8W { w: Tensor::cat(&ws, 0).contiguous(), s: Tensor::cat(&ss, 0).contiguous(), s_lt: None, fp4: None }
         });
         Mtp {
             layers,

@@ -367,6 +367,7 @@ extern "C" int ds41_swizzle_sf_u32(const void* src, void* dst, int R, int K_blk,
 extern "C" int ds41_swizzle_sf_strided_u32(const void* src, void* dst, int R, int K_blk, int row_stride_blk, int groups, cudaStream_t st);
 extern "C" int ds41_swizzle_sf_w_grouped_u32(const void* src, void* dst, int N, int K_blk, int groups, cudaStream_t st);
 extern "C" int ds41_unswizzle_sf_dout_u32(const void* src, void* dst, int M, int N_blk, int dst_row_blk, int groups, cudaStream_t st);
+extern "C" int ds41_transpose_gq8_sd_to_sa_u4(const void* src, void* dst, int M, int N_blk, int groups, cudaStream_t st);
 extern "C" int ds41_fp8_gemm_mx_native(const void* aq, const void* as_, const void* w, const void* ws, void* y,
                                        int M, int N, int K, int bf16out, cudaStream_t st);
 extern "C" int ds41_fp8_gemm_mx_grouped_q8_native(const void* aq, const void* as_, const void* w, const void* ws,
@@ -423,8 +424,10 @@ static std::map<std::tuple<int, int, int, int, int>, std::unique_ptr<MxPlan>> g_
 static std::map<std::tuple<int, int, int, int>, MxWarmBucket> g_gq8_warm; // (bucket, N, K, G)
 static std::unordered_map<cudaStream_t, MxStreamBuf> g_mx_bufs;
 
-static inline int mx_bucket(int M) { return M <= 1024 ? 0 : M <= 2048 ? 1 : 2; }
-static inline int mx_bucket_m(int b) { return b == 0 ? 683 : b == 1 ? 1366 : 2731; }
+static inline int mx_bucket(int M) { return M <= 1024 ? 0 : M <= 2048 ? 1 : M <= 4096 ? 2 : 3; }
+static inline int mx_bucket_m(int b) { return b == 0 ? 683 : b == 1 ? 1366 : b == 2 ? 2731 : 8192; }
+static inline int mx_n_buckets(int N) { return N <= 5120 ? 4 : 3; }
+static inline int mx_bucket_for(int M, int N) { const int b = mx_bucket(M), nb = mx_n_buckets(N); return b < nb ? b : nb - 1; }
 
 struct MxCacheRec {
     uint32_t magic;
@@ -439,7 +442,7 @@ static const char* mx_cache_path() {
     const char* p = std::getenv("DS41_PF_LT_CACHE");
     if (p && *p) return p;
     static std::string def = []() {
-        return std::string("/tmp/ds41_lt_mx_v1_") + std::to_string(cublasLtGetVersion()) + ".bin";
+        return std::string("/tmp/ds41_lt_mx_v3_") + std::to_string(cublasLtGetVersion()) + ".bin";
     }();
     return def.c_str();
 }
@@ -527,24 +530,26 @@ static bool tune_mx_plan(MxPlan* p, MxStreamBuf* buf, const void* aq, const void
     cublasLtMatmulPreference_t pref = nullptr;
     cublasLtMatmulPreferenceCreate(&pref);
     cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &tune_ws, sizeof(tune_ws));
-    cublasLtMatmulHeuristicResult_t hr[6];
+    cublasLtMatmulHeuristicResult_t hr[16];
     int nres = 0;
-    const auto hrc = cublasLtMatmulAlgoGetHeuristic(r.handle, p->op, p->lA, p->lB, p->lC, p->lC, pref, 6, hr, &nres);
+    const auto hrc = cublasLtMatmulAlgoGetHeuristic(r.handle, p->op, p->lA, p->lB, p->lC, p->lC, pref, 16, hr, &nres);
     cublasLtMatmulPreferenceDestroy(pref);
     if (hrc != CUBLAS_STATUS_SUCCESS || nres == 0) return false;
 
     cudaEvent_t e0, e1;
     cudaEventCreate(&e0); cudaEventCreate(&e1);
     const float alpha = 1.f, beta = 0.f;
+    constexpr int TUNE_ITERS = 6;
 
     ds41_fp8_gemm_mx_native(aq, as_, w, ws, y, M, N, K, bf16out, st);
+    ds41_fp8_gemm_mx_native(aq, as_, w, ws, y, M, N, K, bf16out, st);
     cudaEventRecord(e0, st);
-    ds41_fp8_gemm_mx_native(aq, as_, w, ws, y, M, N, K, bf16out, st);
-    ds41_fp8_gemm_mx_native(aq, as_, w, ws, y, M, N, K, bf16out, st);
+    for (int it = 0; it < TUNE_ITERS; ++it)
+        ds41_fp8_gemm_mx_native(aq, as_, w, ws, y, M, N, K, bf16out, st);
     cudaEventRecord(e1, st);
     cudaEventSynchronize(e1);
     float nat_ms = 0.f; cudaEventElapsedTime(&nat_ms, e0, e1);
-    const double nat_us = nat_ms * 500.0;
+    const double nat_us = nat_ms * (1000.0 / TUNE_ITERS);
 
     void* dSB = buf->sb;
     void* dSA = buf->sa;
@@ -566,15 +571,16 @@ static bool tune_mx_plan(MxPlan* p, MxStreamBuf* buf, const void* aq, const void
         if (hr[i].workspaceSize > buf->ws_cap) continue;
         if (cublasLtMatmul(r.handle, p->op, &alpha, w, p->lA, aq, p->lB, &beta, y, p->lC, y, p->lC,
                            &hr[i].algo, buf->ws, buf->ws_cap, st) != CUBLAS_STATUS_SUCCESS) continue;
+        cublasLtMatmul(r.handle, p->op, &alpha, w, p->lA, aq, p->lB, &beta, y, p->lC, y, p->lC,
+                       &hr[i].algo, buf->ws, buf->ws_cap, st);
         cudaEventRecord(e0, st);
-        cublasLtMatmul(r.handle, p->op, &alpha, w, p->lA, aq, p->lB, &beta, y, p->lC, y, p->lC,
-                       &hr[i].algo, buf->ws, buf->ws_cap, st);
-        cublasLtMatmul(r.handle, p->op, &alpha, w, p->lA, aq, p->lB, &beta, y, p->lC, y, p->lC,
-                       &hr[i].algo, buf->ws, buf->ws_cap, st);
+        for (int it = 0; it < TUNE_ITERS; ++it)
+            cublasLtMatmul(r.handle, p->op, &alpha, w, p->lA, aq, p->lB, &beta, y, p->lC, y, p->lC,
+                           &hr[i].algo, buf->ws, buf->ws_cap, st);
         cudaEventRecord(e1, st);
         cudaEventSynchronize(e1);
         float ms = 0.f; cudaEventElapsedTime(&ms, e0, e1);
-        const double us = ms * 500.0;
+        const double us = ms * (1000.0 / TUNE_ITERS);
         if (us < best_us) { best_us = us; best_i = i; }
     }
     cudaEventDestroy(e0); cudaEventDestroy(e1);
@@ -601,24 +607,26 @@ static bool tune_gq8_plan(MxPlan* p, MxStreamBuf* buf, const void* aq, const voi
     cublasLtMatmulPreference_t pref = nullptr;
     cublasLtMatmulPreferenceCreate(&pref);
     cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &tune_ws, sizeof(tune_ws));
-    cublasLtMatmulHeuristicResult_t hr[6];
+    cublasLtMatmulHeuristicResult_t hr[16];
     int nres = 0;
-    const auto hrc = cublasLtMatmulAlgoGetHeuristic(r.handle, p->op, p->lA, p->lB, p->lC, p->lD, pref, 6, hr, &nres);
+    const auto hrc = cublasLtMatmulAlgoGetHeuristic(r.handle, p->op, p->lA, p->lB, p->lC, p->lD, pref, 16, hr, &nres);
     cublasLtMatmulPreferenceDestroy(pref);
     if (hrc != CUBLAS_STATUS_SUCCESS || nres == 0) return false;
 
     cudaEvent_t e0, e1;
     cudaEventCreate(&e0); cudaEventCreate(&e1);
     const float alpha = 1.f, beta = 0.f;
+    constexpr int TUNE_ITERS = 6;
 
     ds41_fp8_gemm_mx_grouped_q8_native(aq, as_, w, ws, yq, ysc, M, N, K, G, ld_out, st);
+    ds41_fp8_gemm_mx_grouped_q8_native(aq, as_, w, ws, yq, ysc, M, N, K, G, ld_out, st);
     cudaEventRecord(e0, st);
-    ds41_fp8_gemm_mx_grouped_q8_native(aq, as_, w, ws, yq, ysc, M, N, K, G, ld_out, st);
-    ds41_fp8_gemm_mx_grouped_q8_native(aq, as_, w, ws, yq, ysc, M, N, K, G, ld_out, st);
+    for (int it = 0; it < TUNE_ITERS; ++it)
+        ds41_fp8_gemm_mx_grouped_q8_native(aq, as_, w, ws, yq, ysc, M, N, K, G, ld_out, st);
     cudaEventRecord(e1, st);
     cudaEventSynchronize(e1);
     float nat_ms = 0.f; cudaEventElapsedTime(&nat_ms, e0, e1);
-    const double nat_us = nat_ms * 500.0;
+    const double nat_us = nat_ms * (1000.0 / TUNE_ITERS);
 
     void *dSB = buf->sb, *dSA = buf->sa, *dSD = buf->sd;
     cublasLtMatmulDescSetAttribute(p->op, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &dSB, sizeof(dSB));
@@ -642,15 +650,16 @@ static bool tune_gq8_plan(MxPlan* p, MxStreamBuf* buf, const void* aq, const voi
         if (hr[i].workspaceSize > buf->ws_cap) continue;
         if (cublasLtMatmul(r.handle, p->op, &alpha, w, p->lA, aq, p->lB, &beta, nullptr, p->lC, yq, p->lD,
                            &hr[i].algo, buf->ws, buf->ws_cap, st) != CUBLAS_STATUS_SUCCESS) continue;
+        cublasLtMatmul(r.handle, p->op, &alpha, w, p->lA, aq, p->lB, &beta, nullptr, p->lC, yq, p->lD,
+                       &hr[i].algo, buf->ws, buf->ws_cap, st);
         cudaEventRecord(e0, st);
-        cublasLtMatmul(r.handle, p->op, &alpha, w, p->lA, aq, p->lB, &beta, nullptr, p->lC, yq, p->lD,
-                       &hr[i].algo, buf->ws, buf->ws_cap, st);
-        cublasLtMatmul(r.handle, p->op, &alpha, w, p->lA, aq, p->lB, &beta, nullptr, p->lC, yq, p->lD,
-                       &hr[i].algo, buf->ws, buf->ws_cap, st);
+        for (int it = 0; it < TUNE_ITERS; ++it)
+            cublasLtMatmul(r.handle, p->op, &alpha, w, p->lA, aq, p->lB, &beta, nullptr, p->lC, yq, p->lD,
+                           &hr[i].algo, buf->ws, buf->ws_cap, st);
         cudaEventRecord(e1, st);
         cudaEventSynchronize(e1);
         float ms = 0.f; cudaEventElapsedTime(&ms, e0, e1);
-        const double us = ms * 500.0;
+        const double us = ms * (1000.0 / TUNE_ITERS);
         if (us < best_us) { best_us = us; best_i = i; }
     }
     cudaEventDestroy(e0); cudaEventDestroy(e1);
@@ -680,11 +689,12 @@ extern "C" int rs_lt_mxfp8_warm(int N, int K, int bf16out) {
         const int b16 = bf16out ? 1 : 0;
         auto st = cur_stream();
         const int k_blk = K >> 5;
+        const int n_b = mx_n_buckets(N);
         bool need_tune = false;
-        for (int b = 0; b < 3; ++b)
+        for (int b = 0; b < n_b; ++b)
             if (!g_mx_warm.count(std::make_tuple(b, N, K, b16))) { need_tune = true; break; }
 
-        const int maxM = need_tune ? mx_bucket_m(2) : 256;
+        const int maxM = need_tune ? mx_bucket_m(n_b - 1) : 256;
         const size_t sa_sz = (size_t)((maxM + 127) & ~127) * (size_t)k_blk;
         const size_t sb_sz = (size_t)((N + 127) & ~127) * (size_t)k_blk;
         auto* buf = mx_buf_for(st, sa_sz, sb_sz, 0, 32ULL << 20);
@@ -704,7 +714,7 @@ extern "C" int rs_lt_mxfp8_warm(int N, int K, int bf16out) {
             cudaMemsetAsync(dWs, 0x7f, (size_t)(N / 32) * k_blk, st);
             auto& r = runtime();
             const float alpha = 1.f, beta = 0.f;
-            for (int b = 0; b < 3; ++b) {
+            for (int b = 0; b < n_b; ++b) {
                 auto key = std::make_tuple(b, N, K, b16);
                 auto it = g_mx_warm.find(key);
                 if (it != g_mx_warm.end()) {
@@ -808,16 +818,86 @@ extern "C" int rs_lt_mxfp8_grouped_q8_warm(int G, int N, int K) {
     }
 }
 
-extern "C" int rs_lt_mxfp8(const void* aq, const void* as_, const void* w, const void* ws, void* y,
-                           int M, int N, int K, int bf16out, cudaStream_t st) {
+extern "C" int rs_lt_mxfp8_active(int M, int N, int K, int bf16out) {
+    static const bool lt_on = !(std::getenv("DS41_PF_LT_MX") && std::getenv("DS41_PF_LT_MX")[0] == '0');
+    static const int lt_min_m = std::getenv("DS41_PF_LT_MIN_M") ? std::atoi(std::getenv("DS41_PF_LT_MIN_M")) : 256;
+    if (!lt_on || M < lt_min_m || (K & 127) || (N & 31)) return 0;
+    auto st = cur_stream();
+    cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(st, &cs) != cudaSuccess || cs != cudaStreamCaptureStatusNone) return 0;
+    const int b16 = bf16out ? 1 : 0;
+    const auto key = std::make_tuple(M, N, K, b16);
+    std::lock_guard<std::mutex> lk(g_mx_mu);
+    auto pit = g_mx_plans.find(key);
+    if (pit != g_mx_plans.end()) return pit->second->use_lt ? 1 : 0;
+    auto wit = g_mx_warm.find(std::make_tuple(mx_bucket_for(M, N), N, K, b16));
+    if (wit == g_mx_warm.end() || !wit->second.valid) return 0;
+    auto p = std::make_unique<MxPlan>();
+    if (wit->second.use_lt) {
+        auto* buf = mx_buf_for(st, 0, 0, 0, std::max(wit->second.ws_bytes, (size_t)16 << 20));
+        if (buf && init_mx_desc(p.get(), M, N, K, b16, buf->ws, buf->ws)) {
+            auto& r = runtime();
+            cublasLtMatmulHeuristicResult_t chk{};
+            if (cublasLtMatmulAlgoCheck(r.handle, p->op, p->lA, p->lB, p->lC, p->lC, &wit->second.algo, &chk) == CUBLAS_STATUS_SUCCESS &&
+                chk.state == CUBLAS_STATUS_SUCCESS && chk.workspaceSize <= buf->ws_cap) {
+                p->use_lt = true;
+                p->algo = wit->second.algo;
+                p->ws_bytes = chk.workspaceSize;
+            }
+        }
+    }
+    const bool ok = p->use_lt;
+    g_mx_plans.emplace(key, std::move(p));
+    return ok ? 1 : 0;
+}
+
+extern "C" int rs_lt_mxfp8_grouped_q8_active(int M, int N, int K, int G) {
+    static const bool lt_on = !(std::getenv("DS41_PF_LT_MX") && std::getenv("DS41_PF_LT_MX")[0] == '0');
+    static const bool gq8_lt = !(std::getenv("DS41_PF_LT_WOA") && std::getenv("DS41_PF_LT_WOA")[0] == '0');
+    static const int lt_min_m = std::getenv("DS41_PF_LT_MIN_M") ? std::atoi(std::getenv("DS41_PF_LT_MIN_M")) : 256;
+    if (!lt_on || !gq8_lt || M < lt_min_m || G < 1 || (K & 127) || (N & 127)) return 0;
+    auto st = cur_stream();
+    cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(st, &cs) != cudaSuccess || cs != cudaStreamCaptureStatusNone) return 0;
+    const int ld_out = G * N;
+    const auto key = std::make_tuple(M, N, K, G, ld_out);
+    std::lock_guard<std::mutex> lk(g_mx_mu);
+    auto pit = g_gq8_plans.find(key);
+    if (pit != g_gq8_plans.end()) return pit->second->use_lt ? 1 : 0;
+    auto wit = g_gq8_warm.find(std::make_tuple(std::min(mx_bucket(M), 2), N, K, G));
+    if (wit == g_gq8_warm.end() || !wit->second.valid) return 0;
+    auto p = std::make_unique<MxPlan>();
+    if (wit->second.use_lt) {
+        const size_t sd_sz = (size_t)G * ((M + 127) & ~127) * (size_t)(N >> 5);
+        auto* buf = mx_buf_for(st, 0, 0, sd_sz, std::max(wit->second.ws_bytes, (size_t)16 << 20));
+        if (buf && init_gq8_desc(p.get(), M, N, K, G, ld_out, buf->ws, buf->ws, buf->sd)) {
+            auto& r = runtime();
+            cublasLtMatmulHeuristicResult_t chk{};
+            if (cublasLtMatmulAlgoCheck(r.handle, p->op, p->lA, p->lB, p->lC, p->lD, &wit->second.algo, &chk) == CUBLAS_STATUS_SUCCESS &&
+                chk.state == CUBLAS_STATUS_SUCCESS && chk.workspaceSize <= buf->ws_cap) {
+                p->use_lt = true;
+                p->algo = wit->second.algo;
+                p->ws_bytes = chk.workspaceSize;
+            }
+        }
+    }
+    const bool ok = p->use_lt;
+    g_gq8_plans.emplace(key, std::move(p));
+    return ok ? 1 : 0;
+}
+
+extern "C" int rs_lt_mxfp8_ex(const void* aq, const void* as_, const void* as_swz, const void* w, const void* ws, const void* ws_swz,
+                              void* y, int M, int N, int K, int bf16out, cudaStream_t st) {
     try {
         cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
         if (cudaStreamIsCapturing(st, &cs) != cudaSuccess || cs != cudaStreamCaptureStatusNone) return 1;
         if (M < 1 || (K & 127) || (N & 31)) return 1;
+        if (!as_ && !as_swz) return 1;
+        if (!ws && !ws_swz) return 1;
 
         const int k_blk = K >> 5;
-        const size_t sa_sz = (size_t)((M + 127) & ~127) * (size_t)k_blk;
-        const size_t sb_sz = (size_t)((N + 127) & ~127) * (size_t)k_blk;
+        const size_t sa_sz = as_swz ? 0 : (size_t)((M + 127) & ~127) * (size_t)k_blk;
+        const size_t sb_sz = ws_swz ? 0 : (size_t)((N + 127) & ~127) * (size_t)k_blk;
         const auto key = std::make_tuple(M, N, K, bf16out ? 1 : 0);
 
         MxPlan* plan = nullptr;
@@ -833,12 +913,14 @@ extern "C" int rs_lt_mxfp8(const void* aq, const void* as_, const void* w, const
                 if (!buf) return 1;
             } else {
                 // Prefer pre-warmed RDMA-safe bucket algo if available (zero cuKernelSetAttribute at runtime!)
-                auto wit = g_mx_warm.find(std::make_tuple(mx_bucket(M), N, K, bf16out ? 1 : 0));
+                auto wit = g_mx_warm.find(std::make_tuple(mx_bucket_for(M, N), N, K, bf16out ? 1 : 0));
                 if (wit != g_mx_warm.end() && wit->second.valid) {
                     auto p = std::make_unique<MxPlan>();
                     if (wit->second.use_lt) {
                         buf = mx_buf_for(st, sa_sz, sb_sz, 0, std::max(wit->second.ws_bytes, (size_t)16 << 20));
-                        if (buf && init_mx_desc(p.get(), M, N, K, bf16out, buf->sb, buf->sa)) {
+                        void* init_sb = ws_swz ? const_cast<void*>(ws_swz) : (buf ? buf->sb : nullptr);
+                        void* init_sa = as_swz ? const_cast<void*>(as_swz) : (buf ? buf->sa : nullptr);
+                        if (buf && init_mx_desc(p.get(), M, N, K, bf16out, init_sb, init_sa)) {
                             cublasLtMatmulHeuristicResult_t chk{};
                             if (cublasLtMatmulAlgoCheck(r.handle, p->op, p->lA, p->lB, p->lC, p->lC, &wit->second.algo, &chk) == CUBLAS_STATUS_SUCCESS &&
                                 chk.state == CUBLAS_STATUS_SUCCESS && chk.workspaceSize <= buf->ws_cap) {
@@ -852,7 +934,10 @@ extern "C" int rs_lt_mxfp8(const void* aq, const void* as_, const void* w, const
                     g_mx_plans.emplace(key, std::move(p));
                     if (!plan->use_lt) return 1;
                 } else {
-                    buf = mx_buf_for(st, sa_sz, sb_sz, 0, 32ULL << 20);
+                    if (!as_ || !ws) return 1;
+                    const size_t t_sa = (size_t)((M + 127) & ~127) * (size_t)k_blk;
+                    const size_t t_sb = (size_t)((N + 127) & ~127) * (size_t)k_blk;
+                    buf = mx_buf_for(st, t_sa, t_sb, 0, 32ULL << 20);
                     if (!buf) return 1;
                     auto p = std::make_unique<MxPlan>();
                     if (init_mx_desc(p.get(), M, N, K, bf16out, buf->sb, buf->sa)) {
@@ -865,10 +950,16 @@ extern "C" int rs_lt_mxfp8(const void* aq, const void* as_, const void* w, const
             }
         }
 
-        if (ds41_swizzle_sf_u32(as_, buf->sa, M, k_blk, 1, st) != 0) return 1;
-        if (ds41_swizzle_sf_u32(ws, buf->sb, N, k_blk, 32, st) != 0) return 1;
-        void* dSB = buf->sb;
-        void* dSA = buf->sa;
+        void* dSA = const_cast<void*>(as_swz);
+        if (!dSA) {
+            if (ds41_swizzle_sf_u32(as_, buf->sa, M, k_blk, 1, st) != 0) return 1;
+            dSA = buf->sa;
+        }
+        void* dSB = const_cast<void*>(ws_swz);
+        if (!dSB) {
+            if (ds41_swizzle_sf_u32(ws, buf->sb, N, k_blk, 32, st) != 0) return 1;
+            dSB = buf->sb;
+        }
         const float alpha = 1.f, beta = 0.f;
         std::lock_guard<std::mutex> lk(g_mx_mu);
         cublasLtMatmulDescSetAttribute(plan->op, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &dSB, sizeof(dSB));
@@ -881,17 +972,26 @@ extern "C" int rs_lt_mxfp8(const void* aq, const void* as_, const void* w, const
     }
 }
 
-extern "C" int rs_lt_mxfp8_grouped_q8(const void* aq, const void* as_, const void* w, const void* ws,
-                                      void* yq, void* ysc, int M, int N, int K, int G, int ld_out, cudaStream_t st) {
+extern "C" int rs_lt_mxfp8(const void* aq, const void* as_, const void* w, const void* ws, void* y,
+                           int M, int N, int K, int bf16out, cudaStream_t st) {
+    return rs_lt_mxfp8_ex(aq, as_, nullptr, w, ws, nullptr, y, M, N, K, bf16out, st);
+}
+
+extern "C" int rs_lt_mxfp8_grouped_q8_ex(const void* aq, const void* as_, const void* as_swz, const void* w, const void* ws, const void* ws_swz,
+                                         void* yq, void* ysc, void* ysc_wob_sa, int M, int N, int K, int G, int ld_out, cudaStream_t st) {
     try {
         cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
         if (cudaStreamIsCapturing(st, &cs) != cudaSuccess || cs != cudaStreamCaptureStatusNone) return 1;
         if (M < 1 || G < 1 || (K & 127) || (N & 127) || (ld_out & 127) || ld_out < G * N) return 1;
+        if (!as_ && !as_swz) return 1;
+        if (!ws && !ws_swz) return 1;
+        if (!ysc && !ysc_wob_sa) return 1;
+        if (ysc_wob_sa && ld_out != G * N) return 1;
 
         const int k_blk = K >> 5, n_blk = N >> 5;
         const int Mpad = (M + 127) & ~127, Npad = (N + 127) & ~127;
-        const size_t sa_sz = (size_t)G * Mpad * k_blk;
-        const size_t sb_sz = (size_t)G * Npad * k_blk;
+        const size_t sa_sz = as_swz ? 0 : (size_t)G * Mpad * k_blk;
+        const size_t sb_sz = ws_swz ? 0 : (size_t)G * Npad * k_blk;
         const size_t sd_sz = (size_t)G * Mpad * n_blk;
         const auto key = std::make_tuple(M, N, K, G, ld_out);
 
@@ -907,12 +1007,14 @@ extern "C" int rs_lt_mxfp8_grouped_q8(const void* aq, const void* as_, const voi
                 buf = mx_buf_for(st, sa_sz, sb_sz, sd_sz, std::max(plan->ws_bytes, (size_t)16 << 20));
                 if (!buf) return 1;
             } else {
-                auto wit = g_gq8_warm.find(std::make_tuple(mx_bucket(M), N, K, G));
+                auto wit = g_gq8_warm.find(std::make_tuple(std::min(mx_bucket(M), 2), N, K, G));
                 if (wit != g_gq8_warm.end() && wit->second.valid) {
                     auto p = std::make_unique<MxPlan>();
                     if (wit->second.use_lt) {
                         buf = mx_buf_for(st, sa_sz, sb_sz, sd_sz, std::max(wit->second.ws_bytes, (size_t)16 << 20));
-                        if (buf && init_gq8_desc(p.get(), M, N, K, G, ld_out, buf->sb, buf->sa, buf->sd)) {
+                        void* init_sb = ws_swz ? const_cast<void*>(ws_swz) : (buf ? buf->sb : nullptr);
+                        void* init_sa = as_swz ? const_cast<void*>(as_swz) : (buf ? buf->sa : nullptr);
+                        if (buf && init_gq8_desc(p.get(), M, N, K, G, ld_out, init_sb, init_sa, buf->sd)) {
                             cublasLtMatmulHeuristicResult_t chk{};
                             if (cublasLtMatmulAlgoCheck(r.handle, p->op, p->lA, p->lB, p->lC, p->lD, &wit->second.algo, &chk) == CUBLAS_STATUS_SUCCESS &&
                                 chk.state == CUBLAS_STATUS_SUCCESS && chk.workspaceSize <= buf->ws_cap) {
@@ -926,7 +1028,8 @@ extern "C" int rs_lt_mxfp8_grouped_q8(const void* aq, const void* as_, const voi
                     g_gq8_plans.emplace(key, std::move(p));
                     if (!plan->use_lt) return 1;
                 } else {
-                    buf = mx_buf_for(st, sa_sz, sb_sz, sd_sz, 32ULL << 20);
+                    if (!as_ || !ws || !ysc) return 1;
+                    buf = mx_buf_for(st, (size_t)G * Mpad * k_blk, (size_t)G * Npad * k_blk, sd_sz, 32ULL << 20);
                     if (!buf) return 1;
                     auto p = std::make_unique<MxPlan>();
                     if (init_gq8_desc(p.get(), M, N, K, G, ld_out, buf->sb, buf->sa, buf->sd)) {
@@ -939,9 +1042,17 @@ extern "C" int rs_lt_mxfp8_grouped_q8(const void* aq, const void* as_, const voi
             }
         }
 
-        if (ds41_swizzle_sf_strided_u32(as_, buf->sa, M, k_blk, G * k_blk, G, st) != 0) return 1;
-        if (ds41_swizzle_sf_w_grouped_u32(ws, buf->sb, N, k_blk, G, st) != 0) return 1;
-        void *dSB = buf->sb, *dSA = buf->sa, *dSD = buf->sd;
+        void* dSA = const_cast<void*>(as_swz);
+        if (!dSA) {
+            if (ds41_swizzle_sf_strided_u32(as_, buf->sa, M, k_blk, G * k_blk, G, st) != 0) return 1;
+            dSA = buf->sa;
+        }
+        void* dSB = const_cast<void*>(ws_swz);
+        if (!dSB) {
+            if (ds41_swizzle_sf_w_grouped_u32(ws, buf->sb, N, k_blk, G, st) != 0) return 1;
+            dSB = buf->sb;
+        }
+        void* dSD = buf->sd;
         const float alpha = 1.f, beta = 0.f;
         cublasStatus_t rc;
         {
@@ -953,8 +1064,16 @@ extern "C" int rs_lt_mxfp8_grouped_q8(const void* aq, const void* as_, const voi
                                 nullptr, plan->lC, yq, plan->lD, &plan->algo, buf->ws, buf->ws_cap, st);
         }
         if (rc != CUBLAS_STATUS_SUCCESS) return 1;
+        if (ysc_wob_sa) {
+            return ds41_transpose_gq8_sd_to_sa_u4(buf->sd, ysc_wob_sa, M, n_blk, G, st) == 0 ? 0 : 1;
+        }
         return ds41_unswizzle_sf_dout_u32(buf->sd, ysc, M, n_blk, ld_out >> 5, G, st) == 0 ? 0 : 1;
     } catch (...) {
         return 1;
     }
+}
+
+extern "C" int rs_lt_mxfp8_grouped_q8(const void* aq, const void* as_, const void* w, const void* ws,
+                                      void* yq, void* ysc, int M, int N, int K, int G, int ld_out, cudaStream_t st) {
+    return rs_lt_mxfp8_grouped_q8_ex(aq, as_, nullptr, w, ws, nullptr, yq, ysc, nullptr, M, N, K, G, ld_out, st);
 }

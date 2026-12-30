@@ -20,14 +20,28 @@ extern "C" {
     fn ds41_swiglu_quant(gu: *const f32, out: *mut std::ffi::c_void, t: i32, i: i32, lim: f32, st: *mut std::ffi::c_void) -> i32;
     fn ds41_swiglu_quant_fp8(gu: *const f32, q: *mut std::ffi::c_void, s_out: *mut std::ffi::c_void, t: i32, i: i32, lim: f32, st: *mut std::ffi::c_void) -> i32;
     fn ds41_swiglu_quant_fp8_b16(gu: *const std::ffi::c_void, q: *mut std::ffi::c_void, s_out: *mut std::ffi::c_void, t: i32, i: i32, lim: f32, st: *mut std::ffi::c_void) -> i32;
+    fn ds41_comp_ratio2_pool(proj: *const f32, out: *mut std::ffi::c_void, ng: i32, hd: i32, st: *mut std::ffi::c_void) -> i32;
+    fn ds41_swiglu_quant_fp8_b16_lt(gu: *const std::ffi::c_void, q: *mut std::ffi::c_void, s_lt: *mut std::ffi::c_void, t: i32, i: i32, lim: f32, st: *mut std::ffi::c_void) -> i32;
     fn ds41_embed_slice_f32(emb: *const std::ffi::c_void, ids: *const i64, out: *mut f32, t: i32, d: i32, v0: i64, vlen: i64, st: *mut std::ffi::c_void) -> i32;
     fn ds41_embed_slice_b16(emb: *const std::ffi::c_void, ids: *const i64, out: *mut std::ffi::c_void, t: i32, d: i32, v0: i64, vlen: i64, st: *mut std::ffi::c_void) -> i32;
     fn ds41_act_quant_fp8(x: *const std::ffi::c_void, q: *mut std::ffi::c_void, s: *mut std::ffi::c_void, numel: i64, st: *mut std::ffi::c_void) -> i32;
     fn ds41_requant_fp8(wq: *const std::ffi::c_void, ws: *const std::ffi::c_void, q: *mut std::ffi::c_void, s: *mut std::ffi::c_void, numel: i64, st: *mut std::ffi::c_void) -> i32;
+    fn ds41_swizzle_sf_u32(src: *const std::ffi::c_void, dst: *mut std::ffi::c_void, r: i32, k_blk: i32, row_div: i32, st: *mut std::ffi::c_void) -> i32;
+    #[cfg(test)]
+    fn ds41_swizzle_sf_strided_u32(src: *const std::ffi::c_void, dst: *mut std::ffi::c_void, r: i32, k_blk: i32, row_stride_blk: i32, groups: i32, st: *mut std::ffi::c_void) -> i32;
+    fn ds41_swizzle_sf_w_grouped_u32(src: *const std::ffi::c_void, dst: *mut std::ffi::c_void, n: i32, k_blk: i32, groups: i32, st: *mut std::ffi::c_void) -> i32;
+    fn ds41_lt_mxfp8_active(m: i32, n: i32, k: i32, bf16out: i32) -> i32;
+    fn ds41_lt_mxfp8_grouped_q8_active(m: i32, n: i32, k: i32, g: i32) -> i32;
     fn ds41_fp8_gemm_mx_ex(aq: *const std::ffi::c_void, as_: *const std::ffi::c_void, w: *const std::ffi::c_void, ws: *const std::ffi::c_void, y: *mut std::ffi::c_void,
                            m: i32, n: i32, k: i32, bf16out: i32, st: *mut std::ffi::c_void) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    fn ds41_fp8_gemm_mx_ex2(aq: *const std::ffi::c_void, as_: *const std::ffi::c_void, as_swz: *const std::ffi::c_void, w: *const std::ffi::c_void, ws: *const std::ffi::c_void, ws_swz: *const std::ffi::c_void,
+                            y: *mut std::ffi::c_void, m: i32, n: i32, k: i32, bf16out: i32, st: *mut std::ffi::c_void) -> i32;
     fn ds41_fp8_gemm_mx_grouped(aq: *const std::ffi::c_void, as_: *const std::ffi::c_void, w: *const std::ffi::c_void, ws: *const std::ffi::c_void, y: *mut std::ffi::c_void, m: i32, n: i32, k: i32, groups: i32, bf16out: i32, st: *mut std::ffi::c_void) -> i32;
     fn ds41_fp8_gemm_mx_grouped_q8(aq: *const std::ffi::c_void, as_: *const std::ffi::c_void, w: *const std::ffi::c_void, ws: *const std::ffi::c_void, yq: *mut std::ffi::c_void, ysc: *mut std::ffi::c_void, m: i32, n: i32, k: i32, groups: i32, ld_out: i32, st: *mut std::ffi::c_void) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    fn ds41_fp8_gemm_mx_grouped_q8_ex(aq: *const std::ffi::c_void, as_: *const std::ffi::c_void, as_swz: *const std::ffi::c_void, w: *const std::ffi::c_void, ws: *const std::ffi::c_void, ws_swz: *const std::ffi::c_void,
+                                      yq: *mut std::ffi::c_void, ysc: *mut std::ffi::c_void, ysc_wob_sa: *mut std::ffi::c_void, m: i32, n: i32, k: i32, groups: i32, ld_out: i32, st: *mut std::ffi::c_void) -> i32;
     #[allow(clippy::too_many_arguments)]
     fn ds41_hc_boundary(x0: *const std::ffi::c_void, x1: *const std::ffi::c_void, x2: *const std::ffi::c_void, res: *const std::ffi::c_void, post: *const f32, comb: *const f32, pre: *const f32, y: *mut std::ffi::c_void, pre_out: *mut std::ffi::c_void,
                         f: *const f32, scale: *const f32, base: *const f32, npre: *mut f32, npost: *mut f32, ncomb: *mut f32, part: *mut f32,
@@ -120,6 +134,10 @@ extern "C" {
     fn ds41_sparse_attn_raq_q8(q: *const std::ffi::c_void, a: *const std::ffi::c_void, na: i32, b: *const std::ffi::c_void, nb: i32,
                                c: *const std::ffi::c_void, c_packed: i32, w: i32, start: i64, lo: i64, pos: *const i64, idx: *const i64, sink: *const f32, freqs: *const f32,
                                oq: *mut std::ffi::c_void, os: *mut std::ffi::c_void, t: i32, h: i32, k: i32, scale: f32, ws: *mut std::ffi::c_void, st: *mut std::ffi::c_void) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    fn ds41_sparse_attn_raq_q8_lt(q: *const std::ffi::c_void, a: *const std::ffi::c_void, na: i32, b: *const std::ffi::c_void, nb: i32,
+                                  c: *const std::ffi::c_void, c_packed: i32, w: i32, start: i64, lo: i64, pos: *const i64, idx: *const i64, sink: *const f32, freqs: *const f32,
+                                  oq: *mut std::ffi::c_void, os_lt: *mut std::ffi::c_void, t: i32, h: i32, k: i32, scale: f32, st: *mut std::ffi::c_void) -> i32;
     fn ds41_sparse_attn_multi_raq(q: *const std::ffi::c_void, seqs: *const AttnSeq, nseq: i32, w: i32, pos: *const i64, sink: *const f32, freqs: *const f32, out: *mut std::ffi::c_void,
                                   h: i32, scale: f32, ws: *mut std::ffi::c_void, st: *mut std::ffi::c_void) -> i32;
     fn ds41_sparse_attn_multi_raq_q8(q: *const std::ffi::c_void, seqs: *const AttnSeq, nseq: i32, w: i32, pos: *const i64, sink: *const f32, freqs: *const f32, oq: *mut std::ffi::c_void, os: *mut std::ffi::c_void,
@@ -128,6 +146,8 @@ extern "C" {
     fn ds41_rms_norm(x: *const std::ffi::c_void, w: *const std::ffi::c_void, y: *mut std::ffi::c_void, rows: i32, n: i32, eps: f32, st: *mut std::ffi::c_void) -> i32;
     fn ds41_rms_norm_cl(x: *const std::ffi::c_void, w: *const std::ffi::c_void, y: *mut std::ffi::c_void, rows: i32, n: i32, eps: f32, cl: *const std::ffi::c_void, st: *mut std::ffi::c_void) -> i32;
     fn ds41_rms_norm_cl_q8(x: *const std::ffi::c_void, w: *const std::ffi::c_void, y: *mut std::ffi::c_void, yq: *mut std::ffi::c_void, ys: *mut std::ffi::c_void, rows: i32, pad_rows: i32, n: i32, x_ld: i32, eps: f32, cl: *const std::ffi::c_void, st: *mut std::ffi::c_void) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    fn ds41_rms_norm_cl_q8_ex(x: *const std::ffi::c_void, w: *const std::ffi::c_void, y: *mut std::ffi::c_void, yq: *mut std::ffi::c_void, ys: *mut std::ffi::c_void, rows: i32, pad_rows: i32, n: i32, x_ld: i32, eps: f32, cl: *const std::ffi::c_void, lt_swz: i32, st: *mut std::ffi::c_void) -> i32;
     fn ds41_f32_to_act_quant_fp8(x: *const f32, q: *mut std::ffi::c_void, s: *mut std::ffi::c_void, rows: i32, n: i32, st: *mut std::ffi::c_void) -> i32;
     fn ds41_rmsn_rope_act_quant_strided(x: *const std::ffi::c_void, x_ld: i32, w: *const std::ffi::c_void, pos: *const i64, freqs: *const f32, out: *mut std::ffi::c_void, rows: i32, d: i32, rd: i32, eps: f32, inverse: i32, st: *mut std::ffi::c_void) -> i32;
     fn ds41_mtp_seed_kv_commit(kv_all: *const std::ffi::c_void, ws: *const *const std::ffi::c_void, freqs: *const *const f32, wins: *const *mut std::ffi::c_void, rows: i32, n_mtp: i32, d: i32, rd: i32, pos0: i64, window: i64, eps: f32, st: *mut std::ffi::c_void) -> i32;
@@ -847,6 +867,14 @@ pub fn fp4_pack(x: &Tensor, block: i64, e4m3_scale: bool, row_bytes: i64) -> Ten
     y
 }
 /// Unpack packed FP4 KV rows `[rows, row_bytes]` Uint8 back to `[rows, d]` BF16 (bitwise identical to `fp4_quant`).
+/// Fused ratio-2 compressor pool (L0 0-ULP): `proj [>=2*ng, 2*hd]` FP32 -> `[ng, hd]` BF16.
+pub fn comp_ratio2_pool(proj: &Tensor, ng: i64, hd: i64) -> Tensor {
+    let proj = proj.contiguous();
+    let out = Tensor::empty([ng, hd], (Kind::BFloat16, proj.device()));
+    let rc = unsafe { ds41_comp_ratio2_pool(proj.data_ptr() as *const f32, out.data_ptr(), ng as i32, hd as i32, rs_current_stream()) };
+    assert_eq!(rc, 0, "ds41_comp_ratio2_pool failed");
+    out
+}
 pub fn fp4_unpack(x: &Tensor, d: i64, block: i64, e4m3_scale: bool) -> Tensor {
     let x = x.contiguous();
     assert_eq!(x.kind(), Kind::Uint8, "fp4_unpack: expected Uint8");
@@ -894,6 +922,17 @@ pub fn swiglu_quant_fp8_b16(gu: &Tensor, lim: f64) -> (Tensor, Tensor) {
     let sc = Tensor::empty([t, i / 32], (Kind::Uint8, g.device()));
     assert_eq!(unsafe { ds41_swiglu_quant_fp8_b16(g.data_ptr(), q.data_ptr(), sc.data_ptr(), t as i32, i as i32, lim as f32, rs_current_stream()) }, 0, "ds41_swiglu_quant_fp8_b16");
     (q, sc)
+}
+/// `swiglu_quant_fp8_b16` emitting scales directly in cuBLASLt 128x4 layout `[((t+127)&~127) * (i/32)]`.
+pub fn swiglu_quant_fp8_b16_lt(gu: &Tensor, lim: f64) -> (Tensor, Tensor) {
+    let (t, i2) = (gu.size()[0], gu.size()[1]);
+    let i = i2 / 2;
+    assert_eq!(i % 128, 0, "swiglu_quant_fp8_b16_lt I % 128");
+    let g = gu.to_kind(Kind::BFloat16).contiguous();
+    let q = Tensor::empty([t, i], (Kind::Uint8, g.device()));
+    let s_lt = Tensor::empty([((t + 127) & !127) * (i / 32)], (Kind::Uint8, g.device()));
+    assert_eq!(unsafe { ds41_swiglu_quant_fp8_b16_lt(g.data_ptr(), q.data_ptr(), s_lt.data_ptr(), t as i32, i as i32, lim as f32, rs_current_stream()) }, 0, "ds41_swiglu_quant_fp8_b16_lt");
+    (q, s_lt)
 }
 
 /// `bf16_gemv` for 1..16 rows on the BF16 MMA. Not used: unlike the FP8 one, the CUDA-core BF16 GEMV stays memory-bound
@@ -968,6 +1007,35 @@ pub fn fp8_gemm_mx_grouped_q8_pad(xq: &Tensor, xs: &Tensor, w: &Tensor, ws: &Ten
         let _ = ysc.narrow(0, m, pad_rows - m).zero_();
     }
     Some((yq, ysc))
+}
+/// Grouped `wo_a` MXFP8 GEMM accepting optional pre-swizzled input/weight scales (`xs_swz`, `ws_swz`)
+/// and directly emitting `wo_b`'s cuBLASLt 128x4 `B_SCALE` (`ysc_wob_sa`) via coalesced 16B slab transpose.
+#[allow(clippy::too_many_arguments)]
+pub fn fp8_gemm_mx_grouped_q8_swz_out(
+    xq: &Tensor, xs: Option<&Tensor>, xs_swz: Option<&Tensor>,
+    w: &Tensor, ws: &Tensor, ws_swz: Option<&Tensor>,
+    n: i64, groups: i64,
+) -> Option<(Tensor, Tensor)> {
+    let m = xq.size()[0];
+    let k = xq.size()[1] / groups;
+    let gn = groups * n;
+    if !xq.is_contiguous() || xq.size()[1] != groups * k || w.size() != [gn, k] || (n & 127) != 0 || (k & 127) != 0 {
+        return None;
+    }
+    let as_ptr = xs.map_or(std::ptr::null(), |t| { assert!(t.is_contiguous()); t.data_ptr() as *const std::ffi::c_void });
+    let as_swz_ptr = xs_swz.map_or(std::ptr::null(), |t| { assert!(t.is_contiguous()); t.data_ptr() as *const std::ffi::c_void });
+    let ws_swz_ptr = ws_swz.map_or(std::ptr::null(), |t| { assert!(t.is_contiguous()); t.data_ptr() as *const std::ffi::c_void });
+    let yq = Tensor::empty([m, gn], (Kind::Uint8, xq.device()));
+    let ysc_wob_sa = Tensor::empty([((m + 127) & !127) * (gn / 32)], (Kind::Uint8, xq.device()));
+    let rc = unsafe {
+        ds41_fp8_gemm_mx_grouped_q8_ex(
+            xq.data_ptr(), as_ptr, as_swz_ptr,
+            w.data_ptr(), ws.data_ptr(), ws_swz_ptr,
+            yq.data_ptr(), std::ptr::null_mut(), ysc_wob_sa.data_ptr(),
+            m as i32, n as i32, k as i32, groups as i32, gn as i32, rs_current_stream(),
+        )
+    };
+    (rc == 0).then_some((yq, ysc_wob_sa))
 }
 /// Same contract as `fp8_gemv` for any m (BF16 MMA tiles; used for m > 8).
 pub fn fp8_mm(x: &Tensor, w: &Tensor, ws: &Tensor) -> Tensor {
@@ -1197,6 +1265,42 @@ pub fn sparse_attn_into_raq_q8(q: &Tensor, pools: [Option<&Tensor>; 3], window: 
         ds41_sparse_attn_raq_q8(q.data_ptr(), ptr(0), rows(0), ptr(1), rows(1), ptr(2), i32::from(c_packed), w as i32, window.map_or(0, |x| x.1), lo,
             pos.data_ptr() as *const i64, idx.data_ptr() as *const i64, sink.data_ptr() as *const f32, freqs.data_ptr() as *const f32,
             oq.data_ptr(), os.data_ptr(), t as i32, h as i32, k as i32, scale as f32, wp, rs_current_stream())
+    };
+    rc == 0
+}
+/// `sparse_attn_into_raq_q8` emitting scales directly in cuBLASLt grouped 128x4 layout for `wo_a` (8 heads/group).
+#[allow(clippy::too_many_arguments)]
+pub fn sparse_attn_into_raq_q8_lt(q: &Tensor, pools: [Option<&Tensor>; 3], window: Option<(i64, i64, &Tensor)>, lo: i64, idx: &Tensor, sink: &Tensor, scale: f64, oq: &Tensor, os_lt: &Tensor, pos_raq: &Tensor, freqs: &Tensor) -> bool {
+    let (t, h, d) = (q.size()[0], q.size()[1], q.size()[2]);
+    let w = window.map_or(0, |x| x.0);
+    let k = w + idx.size()[1];
+    let need_os = (h / 8) * ((t + 127) & !127) * (8 * d / 32);
+    if h > 64 || (h & 7) != 0 || d != 512 || k == 0
+        || !oq.is_contiguous() || !os_lt.is_contiguous()
+        || oq.kind() != Kind::Uint8 || os_lt.kind() != Kind::Uint8
+        || oq.size() != [t, h * d] || os_lt.numel() as i64 != need_os {
+        return false;
+    }
+    let q = q.to_kind(Kind::BFloat16).contiguous();
+    let c_packed = pools[2].is_some_and(|x| x.kind() == Kind::Uint8);
+    let p: Vec<Option<Tensor>> = pools.iter().enumerate().map(|(i, p)| p.map(|x| {
+        if i == 2 && x.kind() == Kind::Uint8 {
+            assert_eq!(x.size()[1], CKV_PACKED_BYTES, "sparse_attn_q8_lt: packed ckv width");
+            x.contiguous()
+        } else {
+            x.to_kind(Kind::BFloat16).contiguous()
+        }
+    })).collect();
+    let rows = |i: usize| p[i].as_ref().map_or(0, |x| x.size()[0] as i32);
+    let ptr = |i: usize| p[i].as_ref().map_or(std::ptr::null(), |x| x.data_ptr() as *const std::ffi::c_void);
+    let idx = idx.to_kind(Kind::Int64).contiguous();
+    let pos = window.map(|x| x.2.to_kind(Kind::Int64).contiguous()).unwrap_or_else(|| pos_raq.to_kind(Kind::Int64).contiguous());
+    let freqs = freqs.to_kind(Kind::Float).contiguous();
+    let sink = sink.to_kind(Kind::Float).contiguous();
+    let rc = unsafe {
+        ds41_sparse_attn_raq_q8_lt(q.data_ptr(), ptr(0), rows(0), ptr(1), rows(1), ptr(2), i32::from(c_packed), w as i32, window.map_or(0, |x| x.1), lo,
+            pos.data_ptr() as *const i64, idx.data_ptr() as *const i64, sink.data_ptr() as *const f32, freqs.data_ptr() as *const f32,
+            oq.data_ptr(), os_lt.data_ptr(), t as i32, h as i32, k as i32, scale as f32, rs_current_stream())
     };
     rc == 0
 }
@@ -1799,6 +1903,27 @@ pub fn rms_norm_cl_q8(x: &Tensor, w: &Tensor, eps: f64, a: Option<&crate::ablate
     if rc != 0 { return None; }
     Some((y, yq, ys))
 }
+/// `rms_norm_cl_q8` emitting scales directly in cuBLASLt 128x4 layout `[((pad_rows+127)&~127) * (n/32)]`.
+pub fn rms_norm_cl_q8_lt(x: &Tensor, w: &Tensor, eps: f64, a: Option<&crate::ablate::ClampArgs>, pad_rows: i64, want_y: bool) -> Option<(Option<Tensor>, Tensor, Tensor)> {
+    let sz = x.size();
+    let n = *sz.last().unwrap();
+    let rows = x.numel() as i64 / n;
+    if x.kind() != Kind::BFloat16 || w.kind() != Kind::BFloat16 || n % 128 != 0 || n > 8 * 2 * 512 || pad_rows < rows { return None; }
+    let (x, x_ld) = if x.dim() == 2 && x.stride()[1] == 1 && (x.stride()[0] % 8 == 0) && ((x.data_ptr() as usize) & 15) == 0 {
+        (x.shallow_clone(), x.stride()[0])
+    } else {
+        (x.contiguous(), n)
+    };
+    let dev = x.device();
+    let y = want_y.then(|| Tensor::empty([pad_rows, n], (Kind::BFloat16, dev)));
+    let yq = Tensor::empty([pad_rows, n], (Kind::Uint8, dev));
+    let ys_lt = Tensor::empty([((pad_rows + 127) & !127) * (n / 32)], (Kind::Uint8, dev));
+    let y_ptr = y.as_ref().map_or(std::ptr::null_mut(), |t| t.data_ptr());
+    let cl_ptr = a.map_or(std::ptr::null(), |c| c as *const _ as *const std::ffi::c_void);
+    let rc = unsafe { ds41_rms_norm_cl_q8_ex(x.data_ptr(), w.data_ptr(), y_ptr, yq.data_ptr(), ys_lt.data_ptr(), rows as i32, pad_rows as i32, n as i32, x_ld as i32, eps as f32, cl_ptr, 1, rs_current_stream()) };
+    if rc != 0 { return None; }
+    Some((y, yq, ys_lt))
+}
 pub fn f32_to_act_quant_fp8(x: &Tensor) -> Option<(Tensor, Tensor)> {
     if x.kind() != Kind::Float || x.dim() != 2 || !x.is_contiguous() { return None; }
     let (rows, n) = (x.size()[0], x.size()[1]);
@@ -2261,6 +2386,64 @@ pub fn fp8_gemv_mx_q(xq: &Tensor, xs: &Tensor, w: &Tensor, ws: &Tensor, ob16: bo
     y
 }
 
+/// Pre-swizzle static 32x32 FP8 block scales `[n/32, k/32]` into cuBLASLt 128x4 layout `[((n+127)&~127) * (k/32)]`.
+pub fn preswizzle_fp8_ws(ws: &Tensor, n: i64, k: i64) -> Option<Tensor> {
+    if !ws.device().is_cuda() || ws.kind() != Kind::Uint8 || !ws.is_contiguous() || n <= 0 || (n & 31) != 0 || k <= 0 || (k & 127) != 0 || ws.size() != [n / 32, k / 32] {
+        return None;
+    }
+    let dst = Tensor::empty([((n + 127) & !127) * (k / 32)], (Kind::Uint8, ws.device()));
+    let rc = unsafe { ds41_swizzle_sf_u32(ws.data_ptr(), dst.data_ptr(), n as i32, (k / 32) as i32, 32, rs_current_stream()) };
+    (rc == 0).then_some(dst)
+}
+/// Pre-swizzle grouped static 32x32 FP8 block scales `[groups * n/32, k/32]` into cuBLASLt grouped 128x4 layout.
+pub fn preswizzle_fp8_ws_grouped(ws: &Tensor, n_per_group: i64, k: i64, groups: i64) -> Option<Tensor> {
+    if !ws.device().is_cuda() || ws.kind() != Kind::Uint8 || !ws.is_contiguous() || groups <= 0 || n_per_group <= 0 || (n_per_group & 31) != 0 || k <= 0 || (k & 127) != 0 || ws.size() != [groups * n_per_group / 32, k / 32] {
+        return None;
+    }
+    let dst = Tensor::empty([groups * ((n_per_group + 127) & !127) * (k / 32)], (Kind::Uint8, ws.device()));
+    let rc = unsafe { ds41_swizzle_sf_w_grouped_u32(ws.data_ptr(), dst.data_ptr(), n_per_group as i32, (k / 32) as i32, groups as i32, rs_current_stream()) };
+    (rc == 0).then_some(dst)
+}
+/// Whether cuBLASLt MXFP8 is verified active for exact `(m, n, k, bf16out)` (materializes & caches the plan on first call).
+pub fn lt_mxfp8_active(m: i64, n: i64, k: i64, bf16out: bool) -> bool {
+    unsafe { ds41_lt_mxfp8_active(m as i32, n as i32, k as i32, bf16out as i32) != 0 }
+}
+/// Whether cuBLASLt grouped MXFP8 (`wo_a`) is verified active for exact `(m, n, k, g)`.
+pub fn lt_mxfp8_grouped_q8_active(m: i64, n: i64, k: i64, g: i64) -> bool {
+    unsafe { ds41_lt_mxfp8_grouped_q8_active(m as i32, n as i32, k as i32, g as i32) != 0 }
+}
+/// `fp8_gemm_mx_q` with optional pre-swizzled activation and weight scales (`xs_swz`, `ws_swz`).
+#[allow(clippy::too_many_arguments)]
+pub fn fp8_gemm_mx_q_ex(xq: &Tensor, xs: Option<&Tensor>, xs_swz: Option<&Tensor>, w: &Tensor, ws: &Tensor, ws_swz: Option<&Tensor>, bf16out: bool) -> Tensor {
+    let xq = xq.contiguous();
+    let xs_c = xs.map(|t| t.contiguous());
+    let (m, k) = (xq.size()[0], xq.size()[1]);
+    let n = w.size()[0];
+    let y = Tensor::empty([m, n], (if bf16out { Kind::BFloat16 } else { Kind::Float }, xq.device()));
+    let as_ptr = xs_c.as_ref().map_or(std::ptr::null(), |t| t.data_ptr() as *const std::ffi::c_void);
+    let as_swz_ptr = xs_swz.map_or(std::ptr::null(), |t| { assert!(t.is_contiguous()); t.data_ptr() as *const std::ffi::c_void });
+    let ws_swz_ptr = ws_swz.map_or(std::ptr::null(), |t| { assert!(t.is_contiguous()); t.data_ptr() as *const std::ffi::c_void });
+    assert_eq!(unsafe {
+        ds41_fp8_gemm_mx_ex2(xq.data_ptr(), as_ptr, as_swz_ptr, w.data_ptr(), ws.data_ptr(), ws_swz_ptr, y.data_ptr(), m as i32, n as i32, k as i32, bf16out as i32, rs_current_stream())
+    }, 0, "ds41_fp8_gemm_mx_ex2");
+    y
+}
+/// `fp8_gemm_mx_q_ex` writing directly into `out`.
+#[allow(clippy::too_many_arguments)]
+pub fn fp8_gemm_mx_q_into_ex(xq: &Tensor, xs: Option<&Tensor>, xs_swz: Option<&Tensor>, w: &Tensor, ws: &Tensor, ws_swz: Option<&Tensor>, out: &Tensor, bf16out: bool) {
+    let xq = xq.contiguous();
+    let xs_c = xs.map(|t| t.contiguous());
+    let (m, k) = (xq.size()[0], xq.size()[1]);
+    let n = w.size()[0];
+    let want_kind = if bf16out { Kind::BFloat16 } else { Kind::Float };
+    assert!(out.is_contiguous() && out.kind() == want_kind && out.size() == [m, n], "fp8_gemm_mx_q_into_ex");
+    let as_ptr = xs_c.as_ref().map_or(std::ptr::null(), |t| t.data_ptr() as *const std::ffi::c_void);
+    let as_swz_ptr = xs_swz.map_or(std::ptr::null(), |t| { assert!(t.is_contiguous()); t.data_ptr() as *const std::ffi::c_void });
+    let ws_swz_ptr = ws_swz.map_or(std::ptr::null(), |t| { assert!(t.is_contiguous()); t.data_ptr() as *const std::ffi::c_void });
+    assert_eq!(unsafe {
+        ds41_fp8_gemm_mx_ex2(xq.data_ptr(), as_ptr, as_swz_ptr, w.data_ptr(), ws.data_ptr(), ws_swz_ptr, out.data_ptr(), m as i32, n as i32, k as i32, bf16out as i32, rs_current_stream())
+    }, 0, "ds41_fp8_gemm_mx_ex2_into");
+}
 /// FP8 linear on the block-scaled tensor-core MMA (prefill): x BF16 [M, K] (act-quantized inside) . W^T, W E4M3 [N, K]
 /// with E8M0 per 32x32 -> FP32 [M, N].
 pub fn fp8_gemm_mx(x: &Tensor, w: &Tensor, ws: &Tensor) -> Tensor {
@@ -4603,5 +4786,262 @@ mod pf_l1_tests {
             fp8_gemm_mx_q_into(&hq, &hs, &w2, &s2, &y1);
             assert!(bits(&y0, &y1), "sh_q8 mismatch m={m} inter={inter}");
         }
+    }
+
+    /// zero-swizzle + coalesced 16B RAQ + direct LT scale chains: strictly 0-ULP bitwise exact
+    /// across non-128-multiple M (682, 683, 1365, 1366).
+    #[test]
+    fn zero_swizzle_lt_and_raq_0ulp() {
+        if !crate::rtorch::Cuda::is_available() { return; }
+        let _g = crate::rtorch::no_grad_guard();
+        let dev = Device::Cuda(0);
+        crate::rtorch::manual_seed(42);
+        let swz_ref = |s: &Tensor, r: i64, k_blk: i64| -> Tensor {
+            let dst = Tensor::empty([((r + 127) & !127) * k_blk], (Kind::Uint8, dev));
+            assert_eq!(unsafe { ds41_swizzle_sf_u32(s.data_ptr(), dst.data_ptr(), r as i32, k_blk as i32, 1, rs_current_stream()) }, 0);
+            dst
+        };
+        let swz_strided_ref = |s: &Tensor, r: i64, k_blk: i64, g: i64| -> Tensor {
+            let dst = Tensor::empty([g * ((r + 127) & !127) * k_blk], (Kind::Uint8, dev));
+            assert_eq!(unsafe { ds41_swizzle_sf_strided_u32(s.data_ptr(), dst.data_ptr(), r as i32, k_blk as i32, (g * k_blk) as i32, g as i32, rs_current_stream()) }, 0);
+            dst
+        };
+
+        // 1. rms_norm_cl_q8_lt (contiguous n=5120 with pad_rows>rows AND strided x_ld=1792, n=1280)
+        for &(rows, pad_rows, n, x_ld) in &[(682i64, 683i64, 5120i64, 5120i64), (1365, 1366, 5120, 5120), (682, 682, 1280, 1792), (1365, 1365, 1280, 1792)] {
+            let full_x = Tensor::randn([rows, x_ld], (Kind::Float, dev)).to_kind(Kind::BFloat16);
+            let x = if x_ld == n { full_x } else { full_x.narrow(1, 0, n) };
+            let w = Tensor::randn([n], (Kind::Float, dev)).to_kind(Kind::BFloat16);
+            for want_y in [false, true] {
+                let (y0, q0, s0) = rms_norm_cl_q8(&x, &w, 1e-6, None, pad_rows, want_y).expect("rms_norm_cl_q8");
+                let (y1, q1, s1_lt) = rms_norm_cl_q8_lt(&x, &w, 1e-6, None, pad_rows, want_y).expect("rms_norm_cl_q8_lt");
+                assert!(bits(&q0, &q1), "rms q mismatch rows={rows} pad={pad_rows} n={n} ld={x_ld}");
+                if want_y { assert!(bits(y0.as_ref().unwrap(), y1.as_ref().unwrap()), "rms y mismatch"); }
+                let s0_swz = swz_ref(&s0, pad_rows, n / 32);
+                assert!(bits(&s0_swz, &s1_lt), "rms s_lt mismatch rows={rows} pad={pad_rows} n={n} ld={x_ld}");
+            }
+        }
+
+        // 2. swiglu_quant_fp8_b16_lt vs swiglu_quant_fp8_b16 + swizzle
+        for &(t, inter) in &[(682i64, 768i64), (1365, 768), (2048, 768)] {
+            let gu = Tensor::randn([t, inter * 2], (Kind::Float, dev)).to_kind(Kind::BFloat16);
+            let (q0, s0) = swiglu_quant_fp8_b16(&gu, 10.0);
+            let (q1, s1_lt) = swiglu_quant_fp8_b16_lt(&gu, 10.0);
+            assert!(bits(&q0, &q1), "swiglu q mismatch t={t}");
+            assert!(bits(&swz_ref(&s0, t, inter / 32), &s1_lt), "swiglu s_lt mismatch t={t}");
+        }
+
+        // 3. sparse_attn_into_raq_q8_lt (H=64, packed ckv, T=682 and T=1365)
+        let (w_win, clen, k_idx, h) = (128i64, 640i64, 512i64, 64i64);
+        let ring = Tensor::randn([w_win, 512], (Kind::Float, dev)).to_kind(Kind::BFloat16);
+        let ckv_p = fp4_pack(&(Tensor::randn([clen, 512], (Kind::Float, dev)) * 2.0).to_kind(Kind::BFloat16), 16, true, CKV_PACKED_BYTES);
+        let sink = Tensor::randn([h], (Kind::Float, dev));
+        let scale = (512.0f64).powf(-0.5);
+        for t in [682i64, 1365] {
+            let q = Tensor::randn([t, h, 512], (Kind::Float, dev)).to_kind(Kind::BFloat16);
+            let kv = Tensor::randn([t, 512], (Kind::Float, dev)).to_kind(Kind::BFloat16);
+            let pos = Tensor::arange_start(300, 300 + t, (Kind::Int64, dev));
+            let idx = Tensor::randint(clen, [t, k_idx], (Kind::Int64, dev)) + (w_win + t);
+            let _ = idx.narrow(1, 0, 13).fill_(-1);
+            let freqs = Tensor::randn([t, 512], (Kind::Float, dev));
+            let oq0 = Tensor::empty([t, h * 512], (Kind::Uint8, dev));
+            let os0 = Tensor::empty([t, h * 16], (Kind::Uint8, dev));
+            assert!(sparse_attn_into_raq_q8(&q, [Some(&ring), Some(&kv), Some(&ckv_p)], Some((w_win, 300, &pos)), 0, &idx, &sink, scale, &oq0, &os0, &pos, &freqs));
+            let oq1 = Tensor::empty([t, h * 512], (Kind::Uint8, dev));
+            let os1_lt = Tensor::empty([(h / 8) * ((t + 127) & !127) * 128], (Kind::Uint8, dev));
+            assert!(sparse_attn_into_raq_q8_lt(&q, [Some(&ring), Some(&kv), Some(&ckv_p)], Some((w_win, 300, &pos)), 0, &idx, &sink, scale, &oq1, &os1_lt, &pos, &freqs));
+            assert!(bits(&oq0, &oq1), "raq_q8_lt oq mismatch t={t}");
+            assert!(bits(&swz_strided_ref(&os0, t, 128, h / 8), &os1_lt), "raq_q8_lt os_lt mismatch t={t}");
+        }
+
+        // 4. End-to-end cuBLASLt zero-swizzle chains (qakv, toa.wq_b, toa.wo_a -> toa.wo_b, shared.w2)
+        warm_mxfp8_prefill(1792, 5120, true);
+        warm_mxfp8_prefill(32768, 1280, true);
+        warm_mxfp8_grouped_q8(8, 1024, 4096);
+        warm_mxfp8_prefill(5120, 8192, true);
+        warm_mxfp8_prefill(5120, 768, true);
+
+        for m in [682i64, 1365] {
+            // 4a. qakv: rms_norm_cl_q8_lt + preswizzle_fp8_ws -> 0-ULP exact vs baseline
+            if lt_mxfp8_active(m, 1792, 5120, true) {
+                let x = Tensor::randn([m, 5120], (Kind::Float, dev)).to_kind(Kind::BFloat16);
+                let nw = Tensor::randn([5120], (Kind::Float, dev)).to_kind(Kind::BFloat16);
+                let w = Tensor::randint(120, [1792, 5120], (Kind::Uint8, dev));
+                let ws = Tensor::randint(120, [1792 / 32, 5120 / 32], (Kind::Uint8, dev)) + 115;
+                let ws_lt = preswizzle_fp8_ws(&ws, 1792, 5120).unwrap();
+                let (_, q0, s0) = rms_norm_cl_q8(&x, &nw, 1e-6, None, m, false).unwrap();
+                let (_, q1, s1_lt) = rms_norm_cl_q8_lt(&x, &nw, 1e-6, None, m, false).unwrap();
+                let y0 = fp8_gemm_mx_q_bf16(&q0, &s0, &w, &ws);
+                let y1 = fp8_gemm_mx_q_ex(&q1, None, Some(&s1_lt), &w, &ws, Some(&ws_lt), true);
+                assert!(bits(&y0, &y1), "qakv zero-swizzle 0-ULP mismatch m={m}");
+            }
+            // 4b. toa.wq_b with strided q_norm
+            if lt_mxfp8_active(m, 32768, 1280, true) {
+                let qakv = Tensor::randn([m, 1792], (Kind::Float, dev)).to_kind(Kind::BFloat16);
+                let qn = Tensor::randn([1280], (Kind::Float, dev)).to_kind(Kind::BFloat16);
+                let w = Tensor::randint(120, [32768, 1280], (Kind::Uint8, dev));
+                let ws = Tensor::randint(120, [32768 / 32, 1280 / 32], (Kind::Uint8, dev)) + 115;
+                let ws_lt = preswizzle_fp8_ws(&ws, 32768, 1280).unwrap();
+                let qr = rms_norm(&qakv.narrow(1, 0, 1280), &qn, 1e-6);
+                let y0 = fp8_gemm_mx_bf16(&qr, &w, &ws);
+                let (_, qq, qs_lt) = rms_norm_cl_q8_lt(&qakv.narrow(1, 0, 1280), &qn, 1e-6, None, m, false).unwrap();
+                let y1 = fp8_gemm_mx_q_ex(&qq, None, Some(&qs_lt), &w, &ws, Some(&ws_lt), true);
+                assert!(bits(&y0, &y1), "toa.wq_b strided zero-swizzle 0-ULP mismatch m={m}");
+            }
+            // 4c. toa.wo_a (os_lt + ws_lt -> ysc_wob_sa) -> toa.wo_b (ysc_wob_sa + ws_lt)
+            if lt_mxfp8_grouped_q8_active(m, 1024, 4096, 8) && lt_mxfp8_active(m, 5120, 8192, true) {
+                let x = Tensor::randn([m, 8 * 4096], (Kind::Float, dev)).to_kind(Kind::BFloat16);
+                let (oq, os) = act_quant_fp8(&x);
+                let os_lt = swz_strided_ref(&os, m, 128, 8);
+                let wa = Tensor::randint(120, [8192, 4096], (Kind::Uint8, dev));
+                let was = Tensor::randint(10, [8192 / 32, 4096 / 32], (Kind::Uint8, dev)) + 120;
+                let was_lt = preswizzle_fp8_ws_grouped(&was, 1024, 4096, 8).unwrap();
+                let wb = Tensor::randint(120, [5120, 8192], (Kind::Uint8, dev));
+                let wbs = Tensor::randint(10, [5120 / 32, 8192 / 32], (Kind::Uint8, dev)) + 120;
+                let wbs_lt = preswizzle_fp8_ws(&wbs, 5120, 8192).unwrap();
+                let (aq0, as0) = fp8_gemm_mx_grouped_q8_pad(&oq, &os, &wa, &was, 1024, 8, m, 8192).unwrap();
+                let y0 = fp8_gemm_mx_q_bf16(&aq0, &as0, &wb, &wbs);
+                let (aq1, as1_wob) = fp8_gemm_mx_grouped_q8_swz_out(&oq, None, Some(&os_lt), &wa, &was, Some(&was_lt), 1024, 8).unwrap();
+                assert!(bits(&aq0, &aq1), "wo_a yq mismatch m={m}");
+                assert!(bits(&swz_ref(&as0, m, 256), &as1_wob), "wo_a->wo_b transpose mismatch m={m}");
+                let y1 = fp8_gemm_mx_q_ex(&aq1, None, Some(&as1_wob), &wb, &wbs, Some(&wbs_lt), true);
+                assert!(bits(&y0, &y1), "wo_a->wo_b zero-swizzle 0-ULP mismatch m={m}");
+            }
+            // 4d. shared.w2 (swiglu_quant_fp8_b16_lt + ws_lt)
+            if lt_mxfp8_active(m, 5120, 768, true) {
+                let gu = Tensor::randn([m, 1536], (Kind::Float, dev)).to_kind(Kind::BFloat16);
+                let w2 = Tensor::randint(120, [5120, 768], (Kind::Uint8, dev));
+                let s2 = Tensor::randint(10, [5120 / 32, 768 / 32], (Kind::Uint8, dev)) + 120;
+                let s2_lt = preswizzle_fp8_ws(&s2, 5120, 768).unwrap();
+                let (hq0, hs0) = swiglu_quant_fp8_b16(&gu, 10.0);
+                let y0 = Tensor::empty([m, 5120], (Kind::BFloat16, dev));
+                fp8_gemm_mx_q_bf16_into(&hq0, &hs0, &w2, &s2, &y0);
+                let (hq1, hs1_lt) = swiglu_quant_fp8_b16_lt(&gu, 10.0);
+                let y1 = Tensor::empty([m, 5120], (Kind::BFloat16, dev));
+                fp8_gemm_mx_q_into_ex(&hq1, None, Some(&hs1_lt), &w2, &s2, Some(&s2_lt), &y1, true);
+                assert!(bits(&y0, &y1), "shared.w2 zero-swizzle 0-ULP mismatch m={m}");
+            }
+        }
+    }
+
+    #[test]
+    fn comp_ratio2_pool_0ulp() {
+        let _g = crate::rtorch::no_grad_guard();
+        let dev = Device::Cuda(0);
+        let hd = 512i64;
+        for &ng in &[1i64, 17, 513, 2048] {
+            let proj = Tensor::randn([ng * 2 + 1, hd * 2], (Kind::Float, dev)) * 3.0;
+            let kv = proj.narrow(0, 0, ng * 2).narrow(1, 0, hd).contiguous().view([ng, 2, hd]);
+            let sc = proj.narrow(0, 0, ng * 2).narrow(1, hd, hd).contiguous().view([ng, 2, hd]).softmax(1, Kind::Float);
+            let ref_b16 = (&kv * &sc).sum_dim_intlist([1].as_slice(), false, Kind::Float).to_kind(Kind::BFloat16);
+            let got = comp_ratio2_pool(&proj, ng, hd);
+            assert!(
+                got.view(-1).to_device(Device::Cpu).equal(&ref_b16.view(-1).to_device(Device::Cpu)),
+                "comp_ratio2_pool not 0-ULP exact for ng={ng}"
+            );
+        }
+    }
+
+    #[test]
+    fn hw_fp8_quant_and_rms_norm_no_clamp_0ulp() {
+        let dev = Device::Cuda(0);
+        let _g = crate::rtorch::no_grad_guard();
+        crate::rtorch::manual_seed(77);
+
+        let swz_ref = |s: &Tensor| -> Tensor {
+            let (r, kb) = (s.size()[0], s.size()[1]);
+            let r_pad = (r + 127) & !127;
+            let out = Tensor::empty([r_pad * kb], (Kind::Uint8, dev));
+            assert_eq!(unsafe { ds41_swizzle_sf_u32(s.data_ptr(), out.data_ptr(), r as i32, kb as i32, 1, rs_current_stream()) }, 0);
+            out
+        };
+
+        // 1. Vectorized swiglu_quant_fp8_b16 & swiglu_quant_fp8_b16_lt vs FP32 swiglu_quant_fp8 reference (0-ULP)
+        for &(t, i_dim) in &[(1i64, 128i64), (7, 768), (131, 768)] {
+            for &lim in &[0.0f64, 10.0] {
+                let gu = (Tensor::randn([t, 2 * i_dim], (Kind::Float, dev)) * 4.0).to_kind(Kind::BFloat16);
+                if t >= 3 {
+                    let _ = gu.narrow(0, 0, 1).zero_(); // all-zero row
+                    let _ = gu.narrow(0, 1, 1).fill_(-0.0); // -0.0 row
+                    let _ = gu.narrow(0, 2, 1).fill_(25.0); // clamped extreme row
+                }
+                let (q_ref, s_ref) = swiglu_quant_fp8(&gu.to_kind(Kind::Float), lim);
+                let (q_got, s_got) = swiglu_quant_fp8_b16(&gu, lim);
+                assert!(q_got.to_device(Device::Cpu).equal(&q_ref.to_device(Device::Cpu)),
+                        "swiglu_quant_fp8_b16 q mismatch T={t} I={i_dim} lim={lim}");
+                assert!(s_got.to_device(Device::Cpu).equal(&s_ref.to_device(Device::Cpu)),
+                        "swiglu_quant_fp8_b16 s mismatch T={t} I={i_dim} lim={lim}");
+                let (q_lt, s_lt) = swiglu_quant_fp8_b16_lt(&gu, lim);
+                assert!(q_lt.to_device(Device::Cpu).equal(&q_ref.to_device(Device::Cpu)),
+                        "swiglu_quant_fp8_b16_lt q mismatch T={t} I={i_dim} lim={lim}");
+                let s_lt_ref = swz_ref(&s_ref);
+                assert!(s_lt.to_device(Device::Cpu).equal(&s_lt_ref.to_device(Device::Cpu)),
+                        "swiglu_quant_fp8_b16_lt s_lt mismatch T={t} I={i_dim} lim={lim}");
+            }
+        }
+
+        // 2. Specialized HAS_CLAMP=false rms_norm_cl2_q8_kernel & rms_norm_q8_1row_kernel (WRITE_Y=false/true, LT_SWZ=false/true)
+        for &(rows, pad_rows, n) in &[(17i64, 19i64, 1280i64), (131, 135, 1280), (131, 135, 5120)] {
+            let x = (Tensor::randn([rows, n], (Kind::Float, dev)) * 2.0).to_kind(Kind::BFloat16);
+            let _ = x.narrow(0, 0, 1).zero_();
+            let w = (Tensor::randn([n], (Kind::Float, dev)) * 0.5 + 1.0).to_kind(Kind::BFloat16);
+            let eps = 1e-6;
+            let y_live = rms_norm(&x, &w, eps);
+            let y_pad_ref = Tensor::zeros([pad_rows, n], (Kind::BFloat16, dev));
+            let _ = y_pad_ref.narrow(0, 0, rows).copy_(&y_live);
+            let (q_ref, s_ref) = f32_to_act_quant_fp8(&y_pad_ref.to_kind(Kind::Float)).unwrap();
+            let s_lt_ref = swz_ref(&s_ref);
+            for &want_y in &[false, true] {
+                let (yo, qg, sg) = rms_norm_cl_q8(&x, &w, eps, None, pad_rows, want_y).unwrap();
+                if want_y {
+                    assert!(yo.unwrap().view_dtype(Kind::Int16).to_device(Device::Cpu)
+                            .equal(&y_pad_ref.view_dtype(Kind::Int16).to_device(Device::Cpu)),
+                            "rms_norm_cl_q8 y mismatch rows={rows} pad={pad_rows} n={n}");
+                }
+                assert!(qg.to_device(Device::Cpu).equal(&q_ref.to_device(Device::Cpu)),
+                        "rms_norm_cl_q8 q mismatch rows={rows} pad={pad_rows} n={n} want_y={want_y}");
+                assert!(sg.to_device(Device::Cpu).equal(&s_ref.to_device(Device::Cpu)),
+                        "rms_norm_cl_q8 s mismatch rows={rows} pad={pad_rows} n={n} want_y={want_y}");
+
+                let (yo2, qg2, s_lt) = rms_norm_cl_q8_lt(&x, &w, eps, None, pad_rows, want_y).unwrap();
+                if want_y {
+                    assert!(yo2.unwrap().view_dtype(Kind::Int16).to_device(Device::Cpu)
+                            .equal(&y_pad_ref.view_dtype(Kind::Int16).to_device(Device::Cpu)),
+                            "rms_norm_cl_q8_lt y mismatch rows={rows} pad={pad_rows} n={n}");
+                }
+                assert!(qg2.to_device(Device::Cpu).equal(&q_ref.to_device(Device::Cpu)),
+                        "rms_norm_cl_q8_lt q mismatch rows={rows} pad={pad_rows} n={n} want_y={want_y}");
+                assert!(s_lt.to_device(Device::Cpu).equal(&s_lt_ref.to_device(Device::Cpu)),
+                        "rms_norm_cl_q8_lt s_lt mismatch rows={rows} pad={pad_rows} n={n} want_y={want_y}");
+            }
+        }
+
+        // 3. Vectorized act_quant_fp8 & requant_fp8 (odd block counts + all non-NaN E4M3 codes + ws=0)
+        for &(r, c) in &[(1i64, 32i64), (3, 96), (67, 5120)] {
+            let x = (Tensor::randn([r, c], (Kind::Float, dev)) * 3.0).to_kind(Kind::BFloat16);
+            let _ = x.narrow(0, 0, 1).zero_();
+            let (q_got, s_got) = act_quant_fp8(&x);
+            let (q_ref, s_ref) = f32_to_act_quant_fp8(&x.to_kind(Kind::Float)).unwrap();
+            assert!(q_got.to_device(Device::Cpu).equal(&q_ref.to_device(Device::Cpu)), "act_quant_fp8 q mismatch {r}x{c}");
+            assert!(s_got.to_device(Device::Cpu).equal(&s_ref.to_device(Device::Cpu)), "act_quant_fp8 s mismatch {r}x{c}");
+        }
+        // Exhaustive E4M3 byte coverage (0x00..0xFE skipping 0x7F/0xFF NaN) across ws=0,115,127,138
+        let mut wq_v = Vec::with_capacity(32 * 12);
+        for blk in 0..12u32 {
+            for lane in 0..32u32 {
+                let mut b = ((blk * 32 + lane) & 0xFF) as u8;
+                if b == 0x7f || b == 0xff { b = 0x7e; }
+                wq_v.push(b);
+            }
+        }
+        let ws_v: Vec<u8> = vec![0, 115, 120, 124, 127, 130, 135, 138, 0, 121, 126, 128];
+        let wq = Tensor::from_slice(&wq_v).view([12, 32]).to_device(dev);
+        let ws = Tensor::from_slice(&ws_v).view([12, 1]).to_device(dev);
+        let (rq_got, rs_got) = requant_fp8(&wq, &ws);
+        // Reference via dequantize (engram::dequant) -> act_quant_fp8
+        let bf_ref = crate::ds41::engram::dequant(&wq, &ws);
+        let (rq_ref, rs_ref) = f32_to_act_quant_fp8(&bf_ref.to_kind(Kind::Float)).unwrap();
+        assert!(rq_got.to_device(Device::Cpu).equal(&rq_ref.to_device(Device::Cpu)), "requant_fp8 q mismatch");
+        assert!(rs_got.to_device(Device::Cpu).equal(&rs_ref.to_device(Device::Cpu)), "requant_fp8 s mismatch");
     }
 }

@@ -57,6 +57,16 @@ __device__ __forceinline__ uint8_t aq_byte(float v, uint32_t e) {
   const __nv_fp8_e4m3 f8(fminf(fmaxf(v / s, -448.f), 448.f));
   return f8.__x;
 }
+__device__ __forceinline__ uint16_t aq_pair(float v0, float v1, uint32_t e) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+  const float inv = __uint_as_float((254u - e) << 23);
+  uint16_t out;
+  asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;\n" : "=h"(out) : "f"(v1 * inv), "f"(v0 * inv));
+  return out;
+#else
+  return (uint16_t)aq_byte(v0, e) | ((uint16_t)aq_byte(v1, e) << 8);
+#endif
+}
 // A fragment of one 32-block: the lane's 8 bytes (K 8q .. 8q+7) split into even / odd positions
 __device__ __forceinline__ void a_split(uint2 v, uint32_t& even, uint32_t& odd) {
   even = __byte_perm(v.x, v.y, 0x6420);
@@ -815,39 +825,60 @@ __global__ void combine_kernel_b16(const P* __restrict__ out, const int* __restr
   *reinterpret_cast<uint2*>(y + (long long)r * H + c) = u;
 }
 
-// act_quant of BF16 rows into E4M3 bytes + UE8M0 bytes per 32 (one warp per block of 32)
+// act_quant of BF16 rows into E4M3 bytes + UE8M0 bytes per 32 (4 threads/block: 16B uint4 loads, 2-step quad shuffle, hardware e4m3x2, 8B uint2 stores)
 __global__ void act_quant_fp8_kernel(const __nv_bfloat16* __restrict__ x, uint8_t* __restrict__ q, uint8_t* __restrict__ s, long long blocks) {
   pdl_entry();
-  const long long b = (long long)blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
-  const int lane = threadIdx.x & 31;
+  const long long b = (long long)blockIdx.x * (blockDim.x >> 2) + (threadIdx.x >> 2);
+  const int lane4 = threadIdx.x & 3;
   if (b >= blocks) return;
-  const float v = __bfloat162float(x[b * 32 + lane]);
-  float a = fabsf(v);
-  for (int o = 16; o; o >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, o));
+  const uint4 xv = *reinterpret_cast<const uint4*>(x + b * 32 + lane4 * 8);
+  const __nv_bfloat162* x2 = reinterpret_cast<const __nv_bfloat162*>(&xv);
+  float vf[8], a = 0.f;
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const float2 f = __bfloat1622float2(x2[i]);
+    vf[2 * i] = f.x; vf[2 * i + 1] = f.y;
+    a = fmaxf(a, fmaxf(fabsf(f.x), fabsf(f.y)));
+  }
+  const unsigned qmask = 0xFu << ((threadIdx.x & 31) & ~3);
+  a = fmaxf(a, __shfl_xor_sync(qmask, a, 1));
+  a = fmaxf(a, __shfl_xor_sync(qmask, a, 2));
   const uint32_t e = aq_scale(a);
-  q[b * 32 + lane] = aq_byte(v, e);
-  if (lane == 0) s[b] = (uint8_t)e;
+  const uint32_t lo = (uint32_t)aq_pair(vf[0], vf[1], e) | ((uint32_t)aq_pair(vf[2], vf[3], e) << 16);
+  const uint32_t hi = (uint32_t)aq_pair(vf[4], vf[5], e) | ((uint32_t)aq_pair(vf[6], vf[7], e) << 16);
+  *reinterpret_cast<uint2*>(q + b * 32 + lane4 * 8) = make_uint2(lo, hi);
+  if (lane4 == 0) s[b] = (uint8_t)e;
 }
 
 // act_quant of rows stored as E4M3 bytes + E8M0 bytes per 32 (the engram tables): the value is the stored byte times
 // the scale built from its exponent bits (ops::e8m0: byte 0 gives 0), rounded to BF16 as engram::upload's dequantize
-// did, then act_quant_fp8_kernel's scale and byte. The prefill GEMM gets the operands act_quant gives the dequantized
-// BF16 rows, without that FP32 / BF16 round trip through memory (26 MB read + written per 4K-token engram layer
-// instead of ~450 MB).
+// did, then act_quant_fp8_kernel's scale and byte. 4 threads per 32-element block (8B uint2 load/store + hardware e4m3x2).
 __global__ void requant_fp8_kernel(const uint8_t* __restrict__ wq, const uint8_t* __restrict__ ws, uint8_t* __restrict__ q,
                                    uint8_t* __restrict__ s, long long blocks) {
   pdl_entry();
-  const long long b = (long long)blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
-  const int lane = threadIdx.x & 31;
+  const long long b = (long long)blockIdx.x * (blockDim.x >> 2) + (threadIdx.x >> 2);
+  const int lane4 = threadIdx.x & 3;
   if (b >= blocks) return;
-  __nv_fp8_e4m3 f;
-  f.__x = wq[b * 32 + lane];
-  const float v = __bfloat162float(__float2bfloat16((float)f * __uint_as_float((uint32_t)ws[b] << 23)));
-  float a = fabsf(v);
-  for (int o = 16; o; o >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, o));
+  const uint2 raw = *reinterpret_cast<const uint2*>(wq + b * 32 + lane4 * 8);
+  const float wsc = __uint_as_float((uint32_t)ws[b] << 23);
+  const uint32_t ww[2] = {raw.x, raw.y};
+  float vf[8], a = 0.f;
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const __half2_raw hr = __nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t)(ww[i >> 1] >> (16 * (i & 1))), __NV_E4M3);
+    const float2 fv = __half22float2(*reinterpret_cast<const __half2*>(&hr));
+    vf[2 * i] = __bfloat162float(__float2bfloat16(fv.x * wsc));
+    vf[2 * i + 1] = __bfloat162float(__float2bfloat16(fv.y * wsc));
+    a = fmaxf(a, fmaxf(fabsf(vf[2 * i]), fabsf(vf[2 * i + 1])));
+  }
+  const unsigned qmask = 0xFu << ((threadIdx.x & 31) & ~3);
+  a = fmaxf(a, __shfl_xor_sync(qmask, a, 1));
+  a = fmaxf(a, __shfl_xor_sync(qmask, a, 2));
   const uint32_t e = aq_scale(a);
-  q[b * 32 + lane] = aq_byte(v, e);
-  if (lane == 0) s[b] = (uint8_t)e;
+  const uint32_t lo = (uint32_t)aq_pair(vf[0], vf[1], e) | ((uint32_t)aq_pair(vf[2], vf[3], e) << 16);
+  const uint32_t hi = (uint32_t)aq_pair(vf[4], vf[5], e) | ((uint32_t)aq_pair(vf[6], vf[7], e) << 16);
+  *reinterpret_cast<uint2*>(q + b * 32 + lane4 * 8) = make_uint2(lo, hi);
+  if (lane4 == 0) s[b] = (uint8_t)e;
 }
 
 // rows per work item: 16 for decode / verify, 32 otherwise
@@ -2942,10 +2973,43 @@ __global__ void unswizzle_sf_dout_u32_kernel(const uint32_t* __restrict__ src, u
     dst[(long long)r * dst_row_q + (long long)g * Nb_quads + cb] = __ldg(src + in_u32);
   }
 }
+// Coalesced 16B slab transpose from cuBLASLt grouped wo_a D_OUT_SCALE [G][num_rb][Nb_quads*128 u32]
+// directly into wo_b B_SCALE [num_rb][G][Nb_quads*128 u32], sanitizing tail rows r >= M to 0x7f7f7f7fu
+// (100% bitwise identical to unswizzle_sf_dout_u32 + swizzle_sf_u32!).
+__global__ void transpose_gq8_sd_to_sa_u4_kernel(const uint4* __restrict__ src, uint4* __restrict__ dst,
+                                                 int M, int num_rb, int slab_u4, int groups) {
+  const long long total = (long long)groups * num_rb * slab_u4;
+  const bool has_tail = (M & 127) != 0;
+  for (long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x; idx < total; idx += (long long)gridDim.x * blockDim.x) {
+    const long long slab = idx / slab_u4;
+    const int j = (int)(idx - slab * slab_u4);
+    const int rb = (int)(slab / groups);
+    const int g = (int)(slab - (long long)rb * groups);
+    uint4 v = __ldg(src + ((long long)g * num_rb + rb) * slab_u4 + j);
+    if (has_tail && rb == num_rb - 1) {
+      const int inner0 = (j & 31) << 2;
+      const int r0 = (rb << 7) | ((inner0 & 3) << 5) | (inner0 >> 2);
+      const int r1 = (rb << 7) | (((inner0 + 1) & 3) << 5) | ((inner0 + 1) >> 2);
+      const int r2 = (rb << 7) | (((inner0 + 2) & 3) << 5) | ((inner0 + 2) >> 2);
+      const int r3 = (rb << 7) | (((inner0 + 3) & 3) << 5) | ((inner0 + 3) >> 2);
+      if (r0 >= M) v.x = 0x7f7f7f7fu;
+      if (r1 >= M) v.y = 0x7f7f7f7fu;
+      if (r2 >= M) v.z = 0x7f7f7f7fu;
+      if (r3 >= M) v.w = 0x7f7f7f7fu;
+    }
+    dst[idx] = v;
+  }
+}
 extern "C" int rs_lt_mxfp8(const void* aq, const void* as_, const void* w, const void* ws, void* y,
                            int M, int N, int K, int bf16out, cudaStream_t st);
+extern "C" int rs_lt_mxfp8_ex(const void* aq, const void* as_, const void* as_swz, const void* w, const void* ws, const void* ws_swz,
+                              void* y, int M, int N, int K, int bf16out, cudaStream_t st);
+extern "C" int rs_lt_mxfp8_active(int M, int N, int K, int bf16out);
 extern "C" int rs_lt_mxfp8_grouped_q8(const void* aq, const void* as_, const void* w, const void* ws,
                                       void* yq, void* ysc, int M, int N, int K, int groups, int ld_out, cudaStream_t st);
+extern "C" int rs_lt_mxfp8_grouped_q8_ex(const void* aq, const void* as_, const void* as_swz, const void* w, const void* ws, const void* ws_swz,
+                                         void* yq, void* ysc, void* ysc_wob_sa, int M, int N, int K, int groups, int ld_out, cudaStream_t st);
+extern "C" int rs_lt_mxfp8_grouped_q8_active(int M, int N, int K, int G);
 
 extern "C" {
 // y [M, N] FP32 = A . W^T: A E4M3 [M, K] + UE8M0 [M, K/32], W E4M3 [N, K] + E8M0 [ceil(N/32), K/32]; K % 64 == 0, N % 8 == 0
@@ -2976,6 +3040,16 @@ int ds41_unswizzle_sf_dout_u32(const void* src, void* dst, int M, int N_blk, int
   unswizzle_sf_dout_u32_kernel<<<blocks, 256, 0, st>>>((const uint32_t*)src, (uint32_t*)dst, M, nb_q, M_pad, dst_row_blk >> 2, groups);
   return (int)cudaGetLastError();
 }
+int ds41_transpose_gq8_sd_to_sa_u4(const void* src, void* dst, int M, int N_blk, int groups, cudaStream_t st) {
+  if (M < 1 || (N_blk & 3) || groups < 1) return 1;
+  const int M_pad = (M + 127) & ~127;
+  const int num_rb = M_pad >> 7;
+  const int slab_u4 = (N_blk >> 2) * 32;   // Nb_quads * 128 u32 / 4 u32-per-uint4
+  const long long total = (long long)groups * num_rb * slab_u4;
+  const int blocks = (int)std::min(2048LL, (total + 255) / 256);
+  transpose_gq8_sd_to_sa_u4_kernel<<<blocks, 256, 0, st>>>((const uint4*)src, (uint4*)dst, M, num_rb, slab_u4, groups);
+  return (int)cudaGetLastError();
+}
 int ds41_swizzle_sf_u32(const void* src, void* dst, int R, int K_blk, int row_div, cudaStream_t st) {
   if (R < 1 || (K_blk & 3) || (row_div != 1 && row_div != 32)) return 1;
   const int Kb_quads = K_blk >> 2;
@@ -2985,16 +3059,27 @@ int ds41_swizzle_sf_u32(const void* src, void* dst, int R, int K_blk, int row_di
   swizzle_sf_u32_kernel<<<grid, 256, 0, st>>>((const uint32_t*)src, (uint32_t*)dst, R, Kb_quads, R_pad, row_div);
   return (int)cudaGetLastError();
 }
+int ds41_lt_mxfp8_active(int M, int N, int K, int bf16out) {
+  return g_gemm_version == 0 ? rs_lt_mxfp8_active(M, N, K, bf16out) : 0;
+}
+int ds41_lt_mxfp8_grouped_q8_active(int M, int N, int K, int G) {
+  return g_gemm_version == 0 ? rs_lt_mxfp8_grouped_q8_active(M, N, K, G) : 0;
+}
 int ds41_fp8_gemm_mx_native(const void* aq, const void* as_, const void* w, const void* ws, void* y, int M, int N, int K, int bf16out, cudaStream_t st);
-int ds41_fp8_gemm_mx_ex(const void* aq, const void* as_, const void* w, const void* ws, void* y, int M, int N, int K, int bf16out, cudaStream_t st) {
+int ds41_fp8_gemm_mx_ex2(const void* aq, const void* as_, const void* as_swz, const void* w, const void* ws, const void* ws_swz,
+                         void* y, int M, int N, int K, int bf16out, cudaStream_t st) {
   if (M < 1 || K % GK || N % 8) return 1;
   static const bool lt_on = !(std::getenv("DS41_PF_LT_MX") && std::getenv("DS41_PF_LT_MX")[0] == '0');
   static const int lt_min_m = std::getenv("DS41_PF_LT_MIN_M") ? std::atoi(std::getenv("DS41_PF_LT_MIN_M")) : 256;
   if (lt_on && g_gemm_version == 0 && M >= lt_min_m && (K & 127) == 0 && (N & 31) == 0) {
-    const int rc = rs_lt_mxfp8(aq, as_, w, ws, y, M, N, K, bf16out, st);
+    const int rc = rs_lt_mxfp8_ex(aq, as_, as_swz, w, ws, ws_swz, y, M, N, K, bf16out, st);
     if (rc == 0) return 0;
   }
+  if (!as_ || !ws) return 1;
   return ds41_fp8_gemm_mx_native(aq, as_, w, ws, y, M, N, K, bf16out, st);
+}
+int ds41_fp8_gemm_mx_ex(const void* aq, const void* as_, const void* w, const void* ws, void* y, int M, int N, int K, int bf16out, cudaStream_t st) {
+  return ds41_fp8_gemm_mx_ex2(aq, as_, nullptr, w, ws, nullptr, y, M, N, K, bf16out, st);
 }
 int ds41_fp8_gemm_mx_native(const void* aq, const void* as_, const void* w, const void* ws, void* y, int M, int N, int K, int bf16out, cudaStream_t st) {
   if (M < 1 || K % GK || N % 8) return 1;
@@ -3055,15 +3140,20 @@ int ds41_fp8_gemm_mx_grouped_q8_native(const void* aq, const void* as_, const vo
   return M <= 256 ? launch_g4_out<2, 2, 2, 2, 4, 3>(aq, as_, w, ws, yq, ysc, M, N, K, st, groups, ld_out)
                   : launch_g4_out<2, 2, 2, 4, 8, 3>(aq, as_, w, ws, yq, ysc, M, N, K, st, groups, ld_out);
 }
-int ds41_fp8_gemm_mx_grouped_q8(const void* aq, const void* as_, const void* w, const void* ws, void* yq, void* ysc, int M, int N, int K, int groups, int ld_out, cudaStream_t st) {
+int ds41_fp8_gemm_mx_grouped_q8_ex(const void* aq, const void* as_, const void* as_swz, const void* w, const void* ws, const void* ws_swz,
+                                   void* yq, void* ysc, void* ysc_wob_sa, int M, int N, int K, int groups, int ld_out, cudaStream_t st) {
   if (M <= 64 || K % 128 || N % 32 || groups < 1 || ld_out < groups * N || ld_out % 32) return 1;
   static const bool lt_on = !(std::getenv("DS41_PF_LT_MX") && std::getenv("DS41_PF_LT_MX")[0] == '0');
   static const bool gq8_lt = !(std::getenv("DS41_PF_LT_WOA") && std::getenv("DS41_PF_LT_WOA")[0] == '0');
   static const int lt_min_m = std::getenv("DS41_PF_LT_MIN_M") ? std::atoi(std::getenv("DS41_PF_LT_MIN_M")) : 256;
   if (lt_on && gq8_lt && g_gemm_version == 0 && M >= lt_min_m && (N & 127) == 0 && (ld_out & 127) == 0) {
-    if (rs_lt_mxfp8_grouped_q8(aq, as_, w, ws, yq, ysc, M, N, K, groups, ld_out, st) == 0) return 0;
+    if (rs_lt_mxfp8_grouped_q8_ex(aq, as_, as_swz, w, ws, ws_swz, yq, ysc, ysc_wob_sa, M, N, K, groups, ld_out, st) == 0) return 0;
   }
+  if (!as_ || !ws || !ysc) return 1;
   return ds41_fp8_gemm_mx_grouped_q8_native(aq, as_, w, ws, yq, ysc, M, N, K, groups, ld_out, st);
+}
+int ds41_fp8_gemm_mx_grouped_q8(const void* aq, const void* as_, const void* w, const void* ws, void* yq, void* ysc, int M, int N, int K, int groups, int ld_out, cudaStream_t st) {
+  return ds41_fp8_gemm_mx_grouped_q8_ex(aq, as_, nullptr, w, ws, nullptr, yq, ysc, nullptr, M, N, K, groups, ld_out, st);
 }
 int ds41_fp8_gemm_mx(const void* aq, const void* as_, const void* w, const void* ws, float* y, int M, int N, int K, cudaStream_t st) {
   return ds41_fp8_gemm_mx_ex(aq, as_, w, ws, y, M, N, K, 0, st);
@@ -3188,13 +3278,13 @@ int ds41_bf16_gemv_mx(const void* x, const void* w, float* y, int m, int n, int 
 int ds41_requant_fp8(const void* wq, const void* ws, void* q, void* s, long long numel, cudaStream_t st) {
   if (numel % 32) return 1;
   const long long blocks = numel / 32;
-  pdl_launch(requant_fp8_kernel, dim3((unsigned)((blocks + 7) / 8)), dim3(256), 0, st, (const uint8_t*)wq, (const uint8_t*)ws, (uint8_t*)q, (uint8_t*)s, blocks);
+  pdl_launch(requant_fp8_kernel, dim3((unsigned)((blocks + 63) / 64)), dim3(256), 0, st, (const uint8_t*)wq, (const uint8_t*)ws, (uint8_t*)q, (uint8_t*)s, blocks);
   return (int)cudaGetLastError();
 }
 int ds41_act_quant_fp8(const void* x, void* q, void* s, long long numel, cudaStream_t st) {
   if (numel % 32) return 1;
   const long long blocks = numel / 32;
-  pdl_launch(act_quant_fp8_kernel, dim3((unsigned)((blocks + 7) / 8)), dim3(256), 0, st, (const __nv_bfloat16*)x, (uint8_t*)q, (uint8_t*)s, blocks);
+  pdl_launch(act_quant_fp8_kernel, dim3((unsigned)((blocks + 63) / 64)), dim3(256), 0, st, (const __nv_bfloat16*)x, (uint8_t*)q, (uint8_t*)s, blocks);
   return (int)cudaGetLastError();
 }
 // prefill items (grouped GEMMs): the down output of every pair, FP32 [P, H], is at most 512 MiB -- more pairs (two
