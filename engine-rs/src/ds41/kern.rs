@@ -427,11 +427,13 @@ pub struct HeadC6 {
     pub bnd: Tensor,
     pub v: i64,
     pub k: i64,
+    pub is_mxfp6: bool,
 }
 
 impl HeadC6 {
     pub fn bytes(&self) -> i64 {
-        (self.lo4.numel() + self.sc.numel() * 4 + self.bnd.numel() * 4) as i64
+        let sc_b = if self.is_mxfp6 { self.sc.numel() } else { self.sc.numel() * 4 };
+        (self.lo4.numel() + sc_b + self.bnd.numel() * 4) as i64
     }
 }
 
@@ -475,7 +477,7 @@ impl HeadCoarseWs {
             temps: Tensor::empty([MAX_M], (Kind::Float, dev)),
             keys: Tensor::empty([MAX_M], (Kind::Int64, dev)),
             packet: Tensor::empty([world * MAX_M * 2], (Kind::Float, dev)),
-            x_f16: Tensor::empty([MAX_M, k], (Kind::Half, dev)),
+            x_f16: Tensor::empty([MAX_M, k + k / 32], (Kind::Half, dev)),
         }
     }
 }
@@ -488,22 +490,38 @@ pub fn head_c6_encode(w: &Tensor) -> Option<HeadC6> {
     if v % 16 != 0 || k % 256 != 0 { return None; }
     let dev = w.device();
     let use_int6 = std::env::var("DS41_VERIFY_HEAD_INT6").is_ok_and(|x| x == "1");
-    let lo4 = Tensor::empty([v, if use_int6 { k / 2 } else { k }], (Kind::Uint8, dev));
-    let hi2 = Tensor::empty(if use_int6 { [v, k / 4] } else { [1, 1] }, (Kind::Uint8, dev));
-    let sc = Tensor::empty([v], (Kind::Float, dev));
-    let bnd = Tensor::empty([v, 2], (Kind::Float, dev));
     extern "C" {
+        fn glm53_mxfp6_head_supported() -> i32;
+        fn glm53_mxfp6_head_encode_cuda(
+            w: *const std::ffi::c_void, v: i32, k: i32,
+            wp: *mut std::ffi::c_void, ws: *mut std::ffi::c_void, bnd: *mut f32,
+            st: *mut std::ffi::c_void,
+        ) -> i32;
         fn glm53_c6_head_encode_cuda(
             w: *const std::ffi::c_void, v: i32, k: i32,
             lo4: *mut std::ffi::c_void, hi2: *mut std::ffi::c_void, sc: *mut std::ffi::c_void, bnd: *mut f32,
             st: *mut std::ffi::c_void,
         ) -> i32;
     }
+    if !use_int6 && unsafe { glm53_mxfp6_head_supported() } != 0 {
+        let wp = Tensor::empty([v * k * 3 / 4], (Kind::Uint8, dev));
+        let ws = Tensor::empty([v * k / 32], (Kind::Uint8, dev));
+        let hi2 = Tensor::empty([1, 1], (Kind::Uint8, dev));
+        let bnd = Tensor::empty([v, 2], (Kind::Float, dev));
+        assert_eq!(unsafe {
+            glm53_mxfp6_head_encode_cuda(w.data_ptr(), v as i32, k as i32, wp.data_ptr(), ws.data_ptr(), bnd.data_ptr().cast(), rs_current_stream())
+        }, 0, "mxfp6_head_encode");
+        return Some(HeadC6 { lo4: wp, _hi2: hi2, sc: ws, bnd, v, k, is_mxfp6: true });
+    }
+    let lo4 = Tensor::empty([v, if use_int6 { k / 2 } else { k }], (Kind::Uint8, dev));
+    let hi2 = Tensor::empty(if use_int6 { [v, k / 4] } else { [1, 1] }, (Kind::Uint8, dev));
+    let sc = Tensor::empty([v], (Kind::Float, dev));
+    let bnd = Tensor::empty([v, 2], (Kind::Float, dev));
     let hi2_ptr = if use_int6 { hi2.data_ptr() } else { std::ptr::null_mut() };
     assert_eq!(unsafe {
         glm53_c6_head_encode_cuda(w.data_ptr(), v as i32, k as i32, lo4.data_ptr(), hi2_ptr, sc.data_ptr(), bnd.data_ptr().cast(), rs_current_stream())
     }, 0, "c6_head_encode");
-    Some(HeadC6 { lo4, _hi2: hi2, sc, bnd, v, k })
+    Some(HeadC6 { lo4, _hi2: hi2, sc, bnd, v, k, is_mxfp6: false })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -537,6 +555,17 @@ fn c12_head_coarse_argmax_parts(
     let lb_all = ws.lb_all.narrow(0, 0, world * m);
     let pkt = ws.packet.narrow(0, 0, world * m * 2).view([world, m, 2]);
     extern "C" {
+        fn glm53_mxfp6_head_coarse_part1_cuda(
+            x: *const std::ffi::c_void, act_buf: *mut std::ffi::c_void, m: i32, v: i32, k: i32,
+            wp: *const std::ffi::c_void, ws: *const std::ffi::c_void, bnd: *const f32,
+            m8: *const std::ffi::c_void, e4: *const std::ffi::c_void, eb: *const std::ffi::c_void,
+            ptr: *const i32, col: *const i32, val: *const std::ffi::c_void,
+            col_offset: i64, temps: *const f32, keys: *const u64,
+            world: i32, rank: i32,
+            ub: *mut f32, cnt: *mut i32, xn: *mut f32, lb_local: *mut f32, top1_row: *mut i32,
+            top1_key: *mut u64, overflow: *mut i32,
+            lb_all: *mut f32, packet: *mut f32, pdl: i32, st: *mut std::ffi::c_void,
+        ) -> i32;
         fn glm53_c12_head_coarse_part1_cuda(
             x: *const std::ffi::c_void, x_f16: *mut std::ffi::c_void, m: i32, v: i32, k: i32,
             q: *const std::ffi::c_void, hi2: *const std::ffi::c_void, sc: *const std::ffi::c_void, bnd: *const f32,
@@ -554,26 +583,44 @@ fn c12_head_coarse_argmax_parts(
             ptr: *const i32, col: *const i32, val: *const std::ffi::c_void,
             col_offset: i64, temps: *const f32, keys: *const u64,
             world: i32, rank: i32,
-            ub: *const f32, lb_all: *const f32, glb: *mut f32, lb_local: *const f32, top1_row: *const i32,
+            ub: *mut f32, lb_all: *const f32, glb: *mut f32, lb_local: *const f32, top1_row: *const i32,
             cand: *mut i32, cnt: *mut i32, overflow: *mut i32,
             part_v: *mut f32, part_i: *mut i32, packet: *mut f32, st: *mut std::ffi::c_void,
         ) -> i32;
         fn ds41_pdl_enabled() -> i32;
     }
-    assert_eq!(unsafe {
-        glm53_c12_head_coarse_part1_cuda(
-            x.data_ptr(), ws.x_f16.data_ptr(), m as i32, c6.v as i32, c6.k as i32,
-            c6.lo4.data_ptr(), if c6._hi2.numel() > 1 { c6._hi2.data_ptr() } else { std::ptr::null() }, c6.sc.data_ptr(), c6.bnd.data_ptr().cast(),
-            c[0].data_ptr(), c[1].data_ptr(), c[2].data_ptr(), c[3].data_ptr().cast(), c[4].data_ptr().cast(), c[5].data_ptr(),
-            col_offset, ws.temps.data_ptr().cast(), ws.keys.data_ptr().cast(),
-            world as i32, rank as i32,
-            ws.ub.data_ptr().cast(), ws.cnt.data_ptr().cast(),
-            ws.xn.data_ptr().cast(), ws.lb.data_ptr().cast(), ws.top1_row.data_ptr().cast(),
-            ws.top1_key.data_ptr().cast(), ws.overflow.data_ptr().cast(),
-            lb_all.data_ptr().cast(), pkt.data_ptr().cast(),
-            ds41_pdl_enabled(), rs_current_stream(),
-        )
-    }, 0, "c12_head_coarse_part1");
+    let rc1 = if c6.is_mxfp6 {
+        unsafe {
+            glm53_mxfp6_head_coarse_part1_cuda(
+                x.data_ptr(), ws.x_f16.data_ptr(), m as i32, c6.v as i32, c6.k as i32,
+                c6.lo4.data_ptr(), c6.sc.data_ptr(), c6.bnd.data_ptr().cast(),
+                c[0].data_ptr(), c[1].data_ptr(), c[2].data_ptr(), c[3].data_ptr().cast(), c[4].data_ptr().cast(), c[5].data_ptr(),
+                col_offset, ws.temps.data_ptr().cast(), ws.keys.data_ptr().cast(),
+                world as i32, rank as i32,
+                ws.ub.data_ptr().cast(), ws.cnt.data_ptr().cast(),
+                ws.xn.data_ptr().cast(), ws.lb.data_ptr().cast(), ws.top1_row.data_ptr().cast(),
+                ws.top1_key.data_ptr().cast(), ws.overflow.data_ptr().cast(),
+                lb_all.data_ptr().cast(), pkt.data_ptr().cast(),
+                ds41_pdl_enabled(), rs_current_stream(),
+            )
+        }
+    } else {
+        unsafe {
+            glm53_c12_head_coarse_part1_cuda(
+                x.data_ptr(), ws.x_f16.data_ptr(), m as i32, c6.v as i32, c6.k as i32,
+                c6.lo4.data_ptr(), if c6._hi2.numel() > 1 { c6._hi2.data_ptr() } else { std::ptr::null() }, c6.sc.data_ptr(), c6.bnd.data_ptr().cast(),
+                c[0].data_ptr(), c[1].data_ptr(), c[2].data_ptr(), c[3].data_ptr().cast(), c[4].data_ptr().cast(), c[5].data_ptr(),
+                col_offset, ws.temps.data_ptr().cast(), ws.keys.data_ptr().cast(),
+                world as i32, rank as i32,
+                ws.ub.data_ptr().cast(), ws.cnt.data_ptr().cast(),
+                ws.xn.data_ptr().cast(), ws.lb.data_ptr().cast(), ws.top1_row.data_ptr().cast(),
+                ws.top1_key.data_ptr().cast(), ws.overflow.data_ptr().cast(),
+                lb_all.data_ptr().cast(), pkt.data_ptr().cast(),
+                ds41_pdl_enabled(), rs_current_stream(),
+            )
+        }
+    };
+    assert_eq!(rc1, 0, "c12_head_coarse_part1");
     if world > 1 { crate::tp::allreduce(&lb_all); }
     assert_eq!(unsafe {
         glm53_c12_head_coarse_part2_cuda(
@@ -4602,6 +4649,65 @@ mod pf_l1_tests {
             let (hq, hs) = swiglu_quant_fp8(&gu, 10.0);
             fp8_gemm_mx_q_into(&hq, &hs, &w2, &s2, &y1);
             assert!(bits(&y0, &y1), "sh_q8 mismatch m={m} inter={inter}");
+        }
+    }
+
+    #[test]
+    fn mxfp6_verify_head_0ulp() {
+        let dev = Device::Cuda(0);
+        // Native SM121 MXFP6-E2M3 + 2-term MXFP8 certified exact coarse verify head vs exact FP32/FP8-row (T=0 and T>0)
+        let (v, k) = (2048i64, 5120i64);
+        let w = (Tensor::randn([v, k], (Kind::Float, dev)) * 0.15).to_kind(Kind::BFloat16).contiguous();
+        let (cw, _) = c12_encode_owned(&w).expect("c12_encode_owned");
+        let c6_m6 = head_c6_encode(&w).expect("head_c6_encode");
+        assert!(c6_m6.is_mxfp6, "expected MXFP6-E2M3 verify head on sm_121a");
+        let c6_fp8 = {
+            let lo4 = Tensor::empty([v, k], (Kind::Uint8, dev));
+            let hi2 = Tensor::empty([1, 1], (Kind::Uint8, dev));
+            let sc = Tensor::empty([v], (Kind::Float, dev));
+            let bnd = Tensor::empty([v, 2], (Kind::Float, dev));
+            extern "C" {
+                fn glm53_c6_head_encode_cuda(
+                    w: *const std::ffi::c_void, v: i32, k: i32,
+                    lo4: *mut std::ffi::c_void, hi2: *mut std::ffi::c_void, sc: *mut std::ffi::c_void, bnd: *mut f32,
+                    st: *mut std::ffi::c_void,
+                ) -> i32;
+            }
+            assert_eq!(unsafe {
+                glm53_c6_head_encode_cuda(w.data_ptr(), v as i32, k as i32, lo4.data_ptr(), std::ptr::null_mut(), sc.data_ptr(), bnd.data_ptr().cast(), rs_current_stream())
+            }, 0);
+            HeadC6 { lo4, _hi2: hi2, sc, bnd, v, k, is_mxfp6: false }
+        };
+        let ws = HeadCoarseWs::new(v, k, 1, dev);
+        let wf = w.to_kind(Kind::Float);
+        for m in [1usize, 4, 6, 11, 16, 20] {
+            let x = (Tensor::randn([m as i64, k], (Kind::Float, dev)) * 0.8).to_kind(Kind::BFloat16).contiguous();
+            let logits = x.to_kind(Kind::Float).matmul(&wf.tr());
+            let temps0 = vec![0.0f32; m];
+            let keys0: Vec<u64> = (0..m as u64).map(|i| 0x1234_5678_9abc_def0u64 ^ i).collect();
+            let pkt0 = c12_head_coarse_argmax_c12(&x, &cw, &c6_m6, &ws, 0, &temps0, &keys0, 1, 0).expect("mxfp6 argmax t=0");
+            let host0: Vec<f32> = Vec::<f32>::try_from(pkt0.to_device(Device::Cpu).view(-1)).unwrap();
+            assert_eq!(ws.overflow.int64_value(&[0]), 0, "mxfp6 overflow at m={m} t=0");
+            let ref_logits: Vec<f32> = Vec::<f32>::try_from(logits.to_device(Device::Cpu).view(-1)).unwrap();
+            for r in 0..m {
+                let mut best_v = f32::NEG_INFINITY;
+                let mut best_i = 0i64;
+                for c in 0..v as usize {
+                    let val = ref_logits[r * v as usize + c];
+                    if val > best_v { best_v = val; best_i = c as i64; }
+                }
+                assert_eq!(host0[r * 2 + 1] as i64, best_i, "mxfp6 greedy mismatch m={m} r={r}");
+            }
+            let temps1 = vec![0.7f32; m];
+            let pkt1 = c12_head_coarse_argmax_c12(&x, &cw, &c6_m6, &ws, 1000, &temps1, &keys0, 1, 0).expect("mxfp6 argmax t=0.7");
+            let host1: Vec<f32> = Vec::<f32>::try_from(pkt1.to_device(Device::Cpu).view(-1)).unwrap();
+            assert_eq!(ws.overflow.int64_value(&[0]), 0, "mxfp6 overflow at m={m} t=0.7");
+            let pkt_ref = c12_head_coarse_argmax_c12(&x, &cw, &c6_fp8, &ws, 1000, &temps1, &keys0, 1, 0).expect("fp8 argmax t=0.7");
+            let ref_h: Vec<f32> = Vec::<f32>::try_from(pkt_ref.to_device(Device::Cpu).view(-1)).unwrap();
+            for r in 0..m {
+                assert_eq!(host1[r * 2 + 1] as i64, ref_h[r * 2 + 1] as i64, "mxfp6 gumbel mismatch m={m} r={r}");
+                assert_eq!(host1[r * 2].to_bits(), ref_h[r * 2].to_bits(), "mxfp6 gumbel val mismatch m={m} r={r}");
+            }
         }
     }
 }

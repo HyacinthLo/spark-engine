@@ -134,7 +134,7 @@ fn main() {
     }
     for k in kernels {
         let src = format!("shim/{k}.cu");
-        let flags = if k.starts_with("ds41_mx") || k == "ds41_attn" { &nv_a } else { &nv };
+        let flags = if k.starts_with("ds41_mx") || k == "ds41_attn" || k == "c12" { &nv_a } else { &nv };
         let obj = cached_object(&src, flags, hh);
         jobs.push((nvcc.clone(), flags.clone(), src, obj));
     }

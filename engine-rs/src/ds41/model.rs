@@ -1093,7 +1093,8 @@ impl Model {
             eprintln!("[ds41] rank{rank} C12 codings: {:.0} MB in {:.1}s (allocated {:.1} GiB)", bytes as f64 / 1e6, t1.elapsed().as_secs_f64(), a as f64 / (1u64 << 30) as f64);
         }
         let head_c6 = super::kern::head_c6_encode(&head).map(|h| {
-            eprintln!("[ds41] rank{rank} verify_head FP8-row: {:.1} MB (vs {:.1} MB C12)", h.bytes() as f64 / 1e6, head.numel() as f64 * 1.5 / 1e6);
+            eprintln!("[ds41] rank{rank} verify_head {}: {:.1} MB (vs {:.1} MB C12)",
+                if h.is_mxfp6 { "MXFP6-E2M3" } else { "FP8-row" }, h.bytes() as f64 / 1e6, head.numel() as f64 * 1.5 / 1e6);
             h
         });
         let head = if head_c12.is_some() && std::env::var("DS41_KEEP_BF16_HEAD").as_deref() != Ok("1") {
