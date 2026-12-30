@@ -53,7 +53,14 @@ impl Hash {
     /// `at`, appended to `out[layer]` (prefill: a chunk's hash ids without allocations per position).
     pub fn at_into(&self, hist: &[i64], out: &mut [Vec<i64>]) {
         let n = self.max_ngram;
-        let mut toks = vec![self.pad; n];
+        let mut stack_toks = [self.pad; 8];
+        let mut heap_toks;
+        let toks: &mut [i64] = if n <= stack_toks.len() {
+            &mut stack_toks[..n]
+        } else {
+            heap_toks = vec![self.pad; n];
+            &mut heap_toks
+        };
         let mut blocked = false;
         for (shift, t) in toks.iter_mut().enumerate() {
             let src = if shift < hist.len() { hist[hist.len() - 1 - shift] } else { DEAD };
@@ -69,6 +76,64 @@ impl Hash {
                 for h in 0..self.n_heads { out.push(rolling.rem_euclid(self.primes[li][i - 1][h]) + self.offsets[li][c]); c += 1; }
             }
         }
+    }
+    /// Batch hash computation for `hist[start..]` using prior context `hist[..start]`.
+    /// Strictly identical to calling `at_into(&hist[p.saturating_sub(4)..p], ...)` for each `p` in `start+1..=hist.len()`,
+    /// without per-token heap allocations and parallelized across cores for prefill-sized chunks.
+    pub fn batch_hashes(&self, hist: &[i64], start: usize) -> Vec<Vec<i64>> {
+        use rayon::prelude::*;
+        let t = hist.len().saturating_sub(start);
+        let cols = self.cols();
+        let n_layers = self.layer_ids.len();
+        let n = self.max_ngram;
+        if t == 0 {
+            return vec![Vec::new(); n_layers];
+        }
+        if t < 1024 || n > 8 {
+            let mut out = vec![Vec::with_capacity(t * cols); n_layers];
+            for k in 0..t {
+                let p = start + k + 1;
+                self.at_into(&hist[p.saturating_sub(4)..p], &mut out);
+            }
+            return out;
+        }
+        let mut out: Vec<Vec<i64>> = (0..n_layers).map(|_| vec![0i64; t * cols]).collect();
+        let block_toks = 512usize;
+        let pad = self.pad;
+        let n_heads = self.n_heads;
+        out.par_iter_mut().enumerate().for_each(|(li, layer_out)| {
+            let m = &self.multipliers[li];
+            let primes = &self.primes[li];
+            let offs = &self.offsets[li];
+            layer_out.par_chunks_mut(block_toks * cols).enumerate().for_each(|(bi, dst)| {
+                let k0 = bi * block_toks;
+                let ntok = dst.len() / cols;
+                let mut toks = [pad; 8];
+                for j in 0..ntok {
+                    let p = start + k0 + j + 1;
+                    let w0 = p.saturating_sub(4);
+                    let wlen = p - w0;
+                    let mut blocked = false;
+                    for (shift, tk) in toks[..n].iter_mut().enumerate() {
+                        let src = if shift < wlen { hist[p - 1 - shift] } else { DEAD };
+                        blocked = blocked || shift >= wlen || src == DEAD;
+                        *tk = if blocked { pad } else { src };
+                    }
+                    let mut rolling = toks[0].wrapping_mul(m[0]);
+                    let mut c = 0usize;
+                    let row = &mut dst[j * cols..(j + 1) * cols];
+                    for i in 1..n {
+                        rolling ^= toks[i].wrapping_mul(m[i]);
+                        let pr = &primes[i - 1];
+                        for h in 0..n_heads {
+                            row[c] = rolling.rem_euclid(pr[h]) + offs[c];
+                            c += 1;
+                        }
+                    }
+                }
+            });
+        });
+        out
     }
 }
 
@@ -570,36 +635,38 @@ pub mod io {
         ) -> i32;
     }
 
-    /// A row piece: file address, length, destination (true: scale buffer) and its offset there.
-    #[derive(Clone, Copy)]
-    struct Item { addr: usize, len: u32, scale: bool, dst: usize }
-
     impl Table {
         /// The rows' weight and scale pieces sorted by file address, and the reads covering them: (first page, pages,
         /// items lo..hi), each item inside one read, consecutive pages merged up to RUN pages.
-        fn plan(&self, rows: &[i64], head_dim: i64) -> (Vec<Item>, Vec<(usize, usize, usize, usize)>) {
+        fn plan(&self, rows: &[i64], head_dim: i64) -> (Vec<ItemC>, Vec<RunC>) {
             let (wb, sb) = (head_dim as usize, head_dim as usize / 32);
             let mut items = Vec::with_capacity(rows.len() * 2);
             for (i, &r) in rows.iter().enumerate() {
                 let r = r as usize;
-                items.push(Item { addr: self.w0 + r * wb, len: wb as u32, scale: false, dst: i * wb });
-                items.push(Item { addr: self.s0 + r * sb, len: sb as u32, scale: true, dst: i * sb });
+                items.push(ItemC { addr: (self.w0 + r * wb) as u64, dst: (i * wb) as u64, len: wb as u32, scale: 0 });
+                items.push(ItemC { addr: (self.s0 + r * sb) as u64, dst: (i * sb) as u64, len: sb as u32, scale: 1 });
             }
-            items.sort_unstable_by_key(|x| x.addr);
-            let mut runs: Vec<(usize, usize, usize, usize)> = Vec::new();
+            if items.len() >= 16384 {
+                use rayon::prelude::*;
+                items.par_sort_unstable_by_key(|x| x.addr);
+            } else {
+                items.sort_unstable_by_key(|x| x.addr);
+            }
+            let mut runs: Vec<RunC> = Vec::with_capacity(items.len());
             for (k, it) in items.iter().enumerate() {
-                let (p0, p1) = (it.addr / PAGE, (it.addr + it.len as usize - 1) / PAGE + 1);
+                let (p0, p1) = (it.addr / PAGE as u64, (it.addr + it.len as u64 - 1) / PAGE as u64 + 1);
                 if let Some(r) = runs.last_mut() {
-                    let end = r.0 + r.1;
-                    if p0 <= end && p1.max(end) - r.0 <= RUN { r.1 = p1.max(end) - r.0; r.3 = k + 1; continue; }
+                    let end = r.p0 + r.np as u64;
+                    let new_np = p1.max(end) - r.p0;
+                    if p0 <= end && new_np <= RUN as u64 { r.np = new_np as u32; r.hi = (k + 1) as u32; continue; }
                 }
-                runs.push((p0, p1 - p0, k, k + 1));
+                runs.push(RunC { p0, np: (p1 - p0) as u32, lo: k as u32, hi: (k + 1) as u32 });
             }
             (items, runs)
         }
 
         /// Production Rust `pread` fallback path (used when `DS41_ENGRAM_URING=0` or `io_uring` returns an error).
-        fn gather_pread(&self, items: &[Item], runs: &[(usize, usize, usize, usize)], rows_len: usize, head_dim: i64) -> (Vec<u8>, Vec<u8>) {
+        fn gather_pread(&self, items: &[ItemC], runs: &[RunC], rows_len: usize, head_dim: i64) -> (Vec<u8>, Vec<u8>) {
             let (wb, sb) = (head_dim as usize, head_dim as usize / 32);
             let mut wbuf = super::buf(rows_len * wb);
             let mut sbuf = super::buf(rows_len * sb);
@@ -612,7 +679,8 @@ pub mod io {
                         let mut buf = Buf::new(RUN * PAGE);
                         loop {
                             let k = next.fetch_add(1, Ordering::Relaxed);
-                            let Some(&(p0, n, lo, hi)) = runs.get(k) else { break };
+                            let Some(run) = runs.get(k) else { break };
+                            let (p0, n, lo, hi) = (run.p0 as usize, run.np as usize, run.lo as usize, run.hi as usize);
                             let b = buf.slice(n * PAGE);
                             let mut got = 0usize;
                             while got < b.len() {
@@ -623,11 +691,11 @@ pub mod io {
                                 if (got & (PAGE - 1)) != 0 { break; }
                             }
                             for it in &items[lo..hi] {
-                                let a = it.addr - p0 * PAGE;
+                                let a = it.addr as usize - p0 * PAGE;
                                 assert!(a + it.len as usize <= got, "engram table short read: need {}, got {}", a + it.len as usize, got);
-                                let dst = if it.scale { so.ptr() } else { wo.ptr() };
+                                let dst = if it.scale != 0 { so.ptr() } else { wo.ptr() };
                                 // SAFETY: every item has its own destination range inside the output buffers
-                                unsafe { std::ptr::copy_nonoverlapping(b.as_ptr().add(a), dst.add(it.dst), it.len as usize) };
+                                unsafe { std::ptr::copy_nonoverlapping(b.as_ptr().add(a), dst.add(it.dst as usize), it.len as usize) };
                             }
                         }
                     });
@@ -645,17 +713,11 @@ pub mod io {
                 let mut wbuf = super::buf(rows.len() * wb);
                 let mut sbuf = super::buf(rows.len() * sb);
                 use std::os::unix::io::AsRawFd;
-                let items_c: Vec<ItemC> = items.iter().map(|it| ItemC {
-                    addr: it.addr as u64, dst: it.dst as u64, len: it.len, scale: u32::from(it.scale),
-                }).collect();
-                let runs_c: Vec<RunC> = runs.iter().map(|&(p0, np, lo, hi)| RunC {
-                    p0: p0 as u64, np: np as u32, lo: lo as u32, hi: hi as u32,
-                }).collect();
                 let rc = unsafe {
                     ds41_uring_engram_gather(
                         self.file.as_raw_fd(),
-                        runs_c.as_ptr(), runs_c.len(),
-                        items_c.as_ptr(),
+                        runs.as_ptr(), runs.len(),
+                        items.as_ptr(),
                         wbuf.as_mut_ptr(), sbuf.as_mut_ptr(),
                         uring_threads(), uring_qd(),
                     )
@@ -675,8 +737,8 @@ pub mod io {
             extern "C" { fn posix_fadvise(fd: i32, offset: i64, len: i64, advice: i32) -> i32; }
             const POSIX_FADV_WILLNEED: i32 = 3;
             use std::os::unix::io::AsRawFd;
-            for (p0, n, _, _) in self.plan(rows, head_dim).1 {
-                unsafe { posix_fadvise(self.file.as_raw_fd(), (p0 * PAGE) as i64, (n * PAGE) as i64, POSIX_FADV_WILLNEED); }
+            for r in self.plan(rows, head_dim).1 {
+                unsafe { posix_fadvise(self.file.as_raw_fd(), (r.p0 as usize * PAGE) as i64, (r.np as usize * PAGE) as i64, POSIX_FADV_WILLNEED); }
             }
         }
     }
@@ -709,15 +771,9 @@ pub mod io {
             // Mix single-page random rows, contiguous >4-page run (0..64), duplicate rows, and last EOF row (255).
             let mut rows: Vec<i64> = (0..64).collect();
             rows.extend([255, 190, 128, 255, 7, 200, 190, 254, 129, 255]);
-            let (items, runs) = tbl.plan(&rows, head_dim);
+            let (items_c, runs_c) = tbl.plan(&rows, head_dim);
             let mut w_uring = vec![0u8; rows.len() * wb];
             let mut s_uring = vec![0u8; rows.len() * sb];
-            let items_c: Vec<ItemC> = items.iter().map(|it| ItemC {
-                addr: it.addr as u64, dst: it.dst as u64, len: it.len, scale: u32::from(it.scale),
-            }).collect();
-            let runs_c: Vec<RunC> = runs.iter().map(|&(p0, np, lo, hi)| RunC {
-                p0: p0 as u64, np: np as u32, lo: lo as u32, hi: hi as u32,
-            }).collect();
             let rc = unsafe {
                 ds41_uring_engram_gather(
                     tbl.file.as_raw_fd(),
@@ -763,13 +819,7 @@ pub mod io {
             let tbl = Table { file, w0, s0 };
             let mut rows: Vec<i64> = (0..48).collect();
             rows.extend([127, 64, 127, 3, 126]);
-            let (items, runs) = tbl.plan(&rows, head_dim);
-            let items_c: Vec<ItemC> = items.iter().map(|it| ItemC {
-                addr: it.addr as u64, dst: it.dst as u64, len: it.len, scale: u32::from(it.scale),
-            }).collect();
-            let runs_c: Vec<RunC> = runs.iter().map(|&(p0, np, lo, hi)| RunC {
-                p0: p0 as u64, np: np as u32, lo: lo as u32, hi: hi as u32,
-            }).collect();
+            let (items_c, runs_c) = tbl.plan(&rows, head_dim);
             let mut w_out = vec![0u8; rows.len() * wb];
             let mut s_out = vec![0u8; rows.len() * sb];
             let rc = unsafe {
@@ -828,13 +878,55 @@ pub mod io {
             }
 
             // Exercise the real production Rust O_DIRECT pread fallback (`Table::gather_pread`) directly on the non-4K EOF file
-            let (w_fb, s_fb) = tbl.gather_pread(&items, &runs, rows.len(), head_dim);
+            let (w_fb, s_fb) = tbl.gather_pread(&items_c, &runs_c, rows.len(), head_dim);
             for (i, &r) in rows.iter().enumerate() {
                 let r = r as usize;
                 assert_eq!(&w_fb[i * wb..(i + 1) * wb], &data[w0 + r * wb..w0 + (r + 1) * wb], "rust fallback weight mismatch");
                 assert_eq!(&s_fb[i * sb..(i + 1) * sb], &data[s0 + r * sb..s0 + (r + 1) * sb], "rust fallback scale mismatch");
             }
             let _ = std::fs::remove_file(&path);
+        }
+
+        #[test]
+        fn engram_batch_hashes_exact() {
+            let h = super::super::Hash {
+                layer_ids: vec![1, 14],
+                max_ngram: 3,
+                n_heads: 4,
+                pad: 0,
+                primes: vec![
+                    vec![vec![10007, 10009, 10037, 10039], vec![20011, 20021, 20023, 20029]],
+                    vec![vec![30011, 30013, 30029, 30047], vec![40009, 40013, 40031, 40037]],
+                ],
+                offsets: vec![(0..8).map(|i| i * 100_000).collect(), (0..8).map(|i| i * 100_000).collect()],
+                multipliers: vec![vec![1315423911, 2654435761, 2246822519], vec![3266489917, 668265263, 374761393]],
+                token_map: vec![],
+                head_dim: 128,
+            };
+            // Cover start=0, start=2, DEAD spans, and parallel threshold (>= 1024).
+            let mut hist: Vec<i64> = (0..2500i64).map(|i| if i % 97 == 0 { super::super::DEAD } else { (i * 7919) % 50000 }).collect();
+            for start in [0usize, 2, 17] {
+                let got = h.batch_hashes(&hist, start);
+                let t = hist.len() - start;
+                let mut ref_out = vec![Vec::with_capacity(t * h.cols()); h.layer_ids.len()];
+                for k in 0..t {
+                    let p = start + k + 1;
+                    h.at_into(&hist[p.saturating_sub(4)..p], &mut ref_out);
+                }
+                assert_eq!(got, ref_out, "batch_hashes mismatch for start={start}");
+                // Verify deferred-hash window slice matches full history bit-for-bit.
+                let base = start.saturating_sub(3);
+                let got_win = h.batch_hashes(&hist[base..], start - base);
+                assert_eq!(got_win, ref_out, "deferred-hash window mismatch for start={start}");
+            }
+            hist.truncate(128);
+            let got_small = h.batch_hashes(&hist, 3);
+            let mut ref_small = vec![Vec::new(); h.layer_ids.len()];
+            for k in 0..(hist.len() - 3) {
+                let p = 3 + k + 1;
+                h.at_into(&hist[p.saturating_sub(4)..p], &mut ref_small);
+            }
+            assert_eq!(got_small, ref_small, "batch_hashes small mismatch");
         }
     }
 }

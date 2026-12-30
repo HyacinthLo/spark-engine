@@ -2522,6 +2522,8 @@ extern "C" void* ds41_event_new() { cudaEvent_t e = nullptr; return cudaEventCre
 extern "C" int ds41_event_record(void* e, cudaStream_t st) { return (int)cudaEventRecord((cudaEvent_t)e, st); }
 extern "C" int ds41_event_sync(void* e) { return (int)cudaEventSynchronize((cudaEvent_t)e); }
 extern "C" int ds41_event_free(void* e) { return (int)cudaEventDestroy((cudaEvent_t)e); }
+extern "C" void* ds41_stream_new_nb() { cudaStream_t s = nullptr; return cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking) ? nullptr : (void*)s; }
+extern "C" int ds41_stream_wait_event(cudaStream_t st, void* e) { return (int)cudaStreamWaitEvent(st, (cudaEvent_t)e, 0); }
 
 // topk_idx for a few long rows (decode / verify at long contexts: one CTA per row scanned a 1M-wide row three times on
 // one SM, ~0.3 ms per index layer at 512k): each row split into slices of TKW_SL keys, one CTA per (slice, row). The

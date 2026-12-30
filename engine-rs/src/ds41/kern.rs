@@ -21,6 +21,7 @@ extern "C" {
     fn ds41_swiglu_quant_fp8(gu: *const f32, q: *mut std::ffi::c_void, s_out: *mut std::ffi::c_void, t: i32, i: i32, lim: f32, st: *mut std::ffi::c_void) -> i32;
     fn ds41_swiglu_quant_fp8_b16(gu: *const std::ffi::c_void, q: *mut std::ffi::c_void, s_out: *mut std::ffi::c_void, t: i32, i: i32, lim: f32, st: *mut std::ffi::c_void) -> i32;
     fn ds41_embed_slice_f32(emb: *const std::ffi::c_void, ids: *const i64, out: *mut f32, t: i32, d: i32, v0: i64, vlen: i64, st: *mut std::ffi::c_void) -> i32;
+    fn ds41_repeat_hc4_b16(x: *const std::ffi::c_void, out: *mut std::ffi::c_void, t: i32, d: i32, st: *mut std::ffi::c_void) -> i32;
     fn ds41_embed_slice_b16(emb: *const std::ffi::c_void, ids: *const i64, out: *mut std::ffi::c_void, t: i32, d: i32, v0: i64, vlen: i64, st: *mut std::ffi::c_void) -> i32;
     fn ds41_act_quant_fp8(x: *const std::ffi::c_void, q: *mut std::ffi::c_void, s: *mut std::ffi::c_void, numel: i64, st: *mut std::ffi::c_void) -> i32;
     fn ds41_requant_fp8(wq: *const std::ffi::c_void, ws: *const std::ffi::c_void, q: *mut std::ffi::c_void, s: *mut std::ffi::c_void, numel: i64, st: *mut std::ffi::c_void) -> i32;
@@ -870,6 +871,14 @@ pub fn embed_slice_b16(emb: &Tensor, ids: &Tensor, v0: i64, vlen: i64) -> Tensor
     assert_eq!(unsafe { ds41_embed_slice_b16(emb.data_ptr(), ids.data_ptr() as *const i64, out.data_ptr(), t as i32, d as i32, v0, vlen, rs_current_stream()) }, 0, "ds41_embed_slice_b16");
     out
 }
+/// Vectorized 16B repeat `[T, D]` BF16 -> `[T, 4, D]` BF16 (0-ULP identical to `x.unsqueeze(1).repeat([1, 4, 1])`).
+pub fn repeat_hc4_b16(x: &Tensor) -> Tensor {
+    let x = x.to_kind(Kind::BFloat16).contiguous();
+    let (t, d) = (x.size()[0], x.size()[1]);
+    let out = Tensor::empty([t, 4, d], (Kind::BFloat16, x.device()));
+    assert_eq!(unsafe { ds41_repeat_hc4_b16(x.data_ptr(), out.data_ptr(), t as i32, d as i32, rs_current_stream()) }, 0, "ds41_repeat_hc4_b16");
+    out
+}
 pub fn embed_slice_f32(emb: &Tensor, ids: &Tensor, v0: i64, vlen: i64) -> Tensor {
     let ids = ids.to_kind(Kind::Int64).contiguous();
     let (t, d) = (ids.size()[0], emb.size()[1]);
@@ -1305,6 +1314,10 @@ extern "C" {
     fn ds41_event_record(e: *mut std::ffi::c_void, st: *mut std::ffi::c_void) -> i32;
     fn ds41_event_sync(e: *mut std::ffi::c_void) -> i32;
     fn ds41_event_free(e: *mut std::ffi::c_void) -> i32;
+    fn ds41_stream_new_nb() -> *mut std::ffi::c_void;
+    fn ds41_stream_wait_event(st: *mut std::ffi::c_void, e: *mut std::ffi::c_void) -> i32;
+    fn rs_set_current_stream(st: *mut std::ffi::c_void);
+    fn rs_tensor_record_stream(t: *const std::ffi::c_void) -> i32;
     fn ds41_host_alloc(n: usize) -> *mut std::ffi::c_void;
     fn ds41_host_free(p: *mut std::ffi::c_void) -> i32;
     fn ds41_win_commit_rows(rings: *const std::ffi::c_void, kv: *const std::ffi::c_void, pos: *const i64, t: i32, w: i32, d: i32, st: *mut std::ffi::c_void) -> i32;
@@ -1592,19 +1605,28 @@ pub fn upload_into<T: crate::rtorch::kind::Element>(dst: &Tensor, v: &[T]) {
         ev.record();
     });
 }
-/// `staged_upload` for prefill-sized bytes (engram rows, ~17 MB a layer): two pinned slots of their own (each reused
-/// after its previous copy ran), so the upload neither blocks the host until the queue drains (a pageable copy does:
-/// the GPU then idles while the host queues the next work) nor pins 8 large slots. DS41_STAGED_BIG=0: pageable.
+/// `staged_upload` for prefill-sized bytes (engram rows, ~67 MB a layer): two pinned slots of their own (each reused
+/// after its previous copy ran), issued on a dedicated non-blocking H2D stream so DMA overlaps with compute already
+/// queued on the main stream (`up_gemm` / `down_gemm` / `def_shared`) with full cross-stream allocator event safety.
+/// DS41_STAGED_BIG=0: pageable.
 pub fn staged_upload_big(src: &[u8], dev: crate::rtorch::Device) -> Tensor {
-    thread_local! { static BIG: std::cell::RefCell<(usize, Vec<(HostBuf, Event)>)> = const { std::cell::RefCell::new((0, Vec::new())) }; }
+    thread_local! {
+        static BIG: std::cell::RefCell<(usize, Vec<(HostBuf, Event)>, *mut std::ffi::c_void)> =
+            const { std::cell::RefCell::new((0, Vec::new(), std::ptr::null_mut())) };
+    }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if !*ON.get_or_init(|| std::env::var("DS41_STAGED_BIG").map_or(true, |v| v != "0")) || crate::tp::graph::capturing() {
         return unsafe { Tensor::from_blob(src.as_ptr(), &[src.len() as i64], &[], Kind::Uint8, crate::rtorch::Device::Cpu) }.to_device(dev);
     }
-    let dst = Tensor::empty([src.len() as i64], (Kind::Uint8, dev));
-    if src.is_empty() { return dst; }
+    if src.is_empty() { return Tensor::empty([0], (Kind::Uint8, dev)); }
     BIG.with(|s| {
         let mut s = s.borrow_mut();
+        if s.2.is_null() {
+            let st = unsafe { ds41_stream_new_nb() };
+            assert!(!st.is_null(), "cudaStreamCreateWithFlags(NonBlocking)");
+            s.2 = st;
+        }
+        let h2d_st = s.2;
         let i = s.0;
         s.0 = (i + 1) % 2;
         while s.1.len() <= i { s.1.push((HostBuf::new(1 << 20), Event::new())); }
@@ -1612,10 +1634,17 @@ pub fn staged_upload_big(src: &[u8], dev: crate::rtorch::Device) -> Tensor {
         ev.sync();
         if buf.len() < src.len() { *buf = HostBuf::new(src.len().next_power_of_two()); }
         buf.as_mut()[..src.len()].copy_from_slice(src);
-        h2d(dst.data_ptr(), &buf.as_mut()[..src.len()]);
-        ev.record();
-    });
-    dst
+        let main_st = unsafe { rs_current_stream() };
+        unsafe { rs_set_current_stream(h2d_st); }
+        let dst = Tensor::empty([src.len() as i64], (Kind::Uint8, dev));
+        let rc_h2d = unsafe { ds41_h2d(dst.data_ptr(), buf.as_mut().as_ptr().cast(), src.len(), h2d_st) };
+        ev.record_on(h2d_st);
+        unsafe { rs_set_current_stream(main_st); }
+        assert_eq!(rc_h2d, 0, "ds41_h2d(h2d_st)");
+        assert_eq!(unsafe { rs_tensor_record_stream(dst.data_ptr()) }, 0, "rs_tensor_record_stream");
+        assert_eq!(unsafe { ds41_stream_wait_event(main_st, ev.0) }, 0, "ds41_stream_wait_event");
+        dst
+    })
 }
 /// Host bytes -> device memory on the current stream (async: a pinned source must stay put until the copy has run).
 pub fn h2d(dst: *mut std::ffi::c_void, src: &[u8]) {
@@ -4602,6 +4631,38 @@ mod pf_l1_tests {
             let (hq, hs) = swiglu_quant_fp8(&gu, 10.0);
             fp8_gemm_mx_q_into(&hq, &hs, &w2, &s2, &y1);
             assert!(bits(&y0, &y1), "sh_q8 mismatch m={m} inter={inter}");
+        }
+    }
+
+    #[test]
+    fn repeat_hc4_and_async_staged_upload_0ulp() {
+        let dev = Device::Cuda(0);
+        let _g = crate::rtorch::no_grad_guard();
+        crate::rtorch::manual_seed(55);
+        // 1. repeat_hc4_b16 0-ULP exact vs unsqueeze(1).repeat([1, 4, 1])
+        let x0 = Tensor::randn([37i64, 5120i64], (Kind::Float, dev)).to_kind(Kind::BFloat16);
+        let rep_ref = x0.unsqueeze(1).repeat([1, 4, 1]).contiguous();
+        let rep_got = repeat_hc4_b16(&x0);
+        assert!(rep_got.view_dtype(Kind::Int16).to_device(Device::Cpu).equal(&rep_ref.view_dtype(Kind::Int16).to_device(Device::Cpu)),
+                "repeat_hc4_b16 not 0-ULP exact");
+        // 2. Async H2D stream staged_upload_big + requant_fp8 back-to-back slot reuse 0-ULP
+        for round in 0..4u8 {
+            let nblk = 256usize;
+            let mut wv = vec![0u8; nblk * 32];
+            let mut sv = vec![0u8; nblk];
+            for (i, b) in wv.iter_mut().enumerate() {
+                let v = ((i + round as usize * 17) & 0x7E) as u8;
+                *b = if v == 0x7f { 0x7e } else { v };
+            }
+            for (i, b) in sv.iter_mut().enumerate() { *b = 120 + ((i + round as usize) & 15) as u8; }
+            let wd = staged_upload_big(&wv, dev);
+            let sd = staged_upload_big(&sv, dev);
+            let (rq_got, rs_got) = requant_fp8(&wd, &sd);
+            let wd_ref = Tensor::from_slice(&wv).to_device(dev);
+            let sd_ref = Tensor::from_slice(&sv).to_device(dev);
+            let (rq_ref, rs_ref) = requant_fp8(&wd_ref, &sd_ref);
+            assert!(rq_got.to_device(Device::Cpu).equal(&rq_ref.to_device(Device::Cpu)), "staged_upload_big async q mismatch r={round}");
+            assert!(rs_got.to_device(Device::Cpu).equal(&rs_ref.to_device(Device::Cpu)), "staged_upload_big async s mismatch r={round}");
         }
     }
 }

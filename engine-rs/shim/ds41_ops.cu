@@ -1260,6 +1260,23 @@ __global__ void embed_slice_b16_kernel(const __nv_bfloat16* __restrict__ emb, co
   const uint4 zero = make_uint4(0u, 0u, 0u, 0u);
   for (int i = threadIdx.x; i < D8; i += blockDim.x) dst[i] = ok ? src[i] : zero;
 }
+// Vectorized 16B repeat [T, D] BF16 -> [T, 4, D] BF16 (replaces unvectorized k_strided_copy in sp_embed_parts).
+__global__ void repeat_hc4_b16_kernel(const uint4* __restrict__ x, uint4* __restrict__ out, int T, int D8) {
+  pdl_entry();
+  const long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= (long long)T * D8) return;
+  const int t = (int)(i / D8), c = (int)(i % D8);
+  const uint4 v = x[(long long)t * D8 + c];
+#pragma unroll
+  for (int k = 0; k < 4; ++k) out[((long long)t * 4 + k) * D8 + c] = v;
+}
+int ds41_repeat_hc4_b16(const void* x, void* out, int T, int D, cudaStream_t st) {
+  if (T < 1) return 0;
+  if (D % 8) return 1;
+  const long long n = (long long)T * (D / 8);
+  pdl_launch(repeat_hc4_b16_kernel, dim3((unsigned)((n + 255) / 256)), dim3(256), 0, st, (const uint4*)x, (uint4*)out, T, D / 8);
+  return (int)cudaGetLastError();
+}
 int ds41_embed_slice_b16(const void* emb, const int64_t* ids, void* out, int T, int D, int64_t v0, int64_t vlen, cudaStream_t st) {
   if (T < 1 || D % 8) return 1;
   embed_slice_b16_kernel<<<T, 256, 0, st>>>((const __nv_bfloat16*)emb, ids, (__nv_bfloat16*)out, T, D / 8, v0, vlen);

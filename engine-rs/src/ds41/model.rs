@@ -226,15 +226,152 @@ impl SpPending {
         self.out
     }
 }
+/// Compact representation of `encoder_sp_parts`'s output `h` when `sp_end_sparse()` is active: stores only the
+/// gathered rows needed for `ced_finish`'s encoder tail and checkpoints (`<= 128` rows ≈ 5.2 MiB) instead of
+/// materializing a full `[t, hc, dim]` tensor (`640-1,280 MiB`).
+struct SparseH {
+    gat: Tensor,
+    idx_of: Vec<i32>,
+    canary: bool,
+}
+impl SparseH {
+    fn slice_rows(&self, off: i64, lo: i64, len: i64) -> Tensor {
+        let shape = self.gat.size();
+        if len == 0 {
+            return Tensor::empty([0, shape[1], shape[2]], (self.gat.kind(), self.gat.device()));
+        }
+        let base = (off + lo) as usize;
+        let mut idxs = Vec::with_capacity(len as usize);
+        for r in base..base + len as usize {
+            let idx = self.idx_of[r];
+            assert!(idx >= 0, "SparseH: ungathered logical row {r} read (canary={})", self.canary);
+            idxs.push(idx as i64);
+        }
+        if idxs.windows(2).all(|w| w[1] == w[0] + 1) {
+            self.gat.narrow(0, idxs[0], len).copy()
+        } else {
+            self.gat.index_select(0, &Tensor::from_slice(&idxs).to_device(self.gat.device()))
+        }
+    }
+}
+/// Async end-of-encoder outputs returned by `encoder_sp_parts` under `sp_end_sparse()` so `ced_finish` can overlap
+/// group `gi`'s decoder KV compression on S7 with later groups' `zg_async`, `pg_async`, and `gat_pend` on S263.
+struct SparseEnd {
+    z_groups: Vec<Option<Tensor>>,
+    groups: Vec<(i64, i64)>,
+    p_full: Tensor,
+    parts: Vec<SpPart>,
+    pg_async: Vec<Option<SpPending>>,
+    zg_async: Vec<Option<SpPending>>,
+    ckv_async: Vec<Vec<SpPending>>,
+    local_comp_done: bool,
+    gat_pend: Option<SpPending>,
+    sparse_h: Option<SparseH>,
+    idx_of: Vec<i32>,
+    canary: bool,
+    comm_active: bool,
+}
+impl SparseEnd {
+    fn wait_and_take_z(&mut self, o: i64, len: i64) -> Tensor {
+        let hi = o + len;
+        for (b, &(a, n, _, _, _)) in self.parts.iter().enumerate() {
+            if a < hi && a + n > o {
+                if let Some(zp) = self.zg_async[b].take() {
+                    let _ = zp.finish();
+                }
+            }
+        }
+        let gi = self.groups.iter().position(|&(g0, gn)| g0 == o && gn == len)
+            .expect("SparseEnd: group range not found");
+        self.z_groups[gi].take().expect("SparseEnd: z_group already taken").narrow(0, 0, len)
+    }
+    fn ensure_tail_ready(&mut self) {
+        for p in &mut self.pg_async {
+            if let Some(pp) = p.take() { let _ = pp.finish(); }
+        }
+        if self.sparse_h.is_none() {
+            if let Some(gp) = self.gat_pend.take() {
+                let gat = gp.finish();
+                let idx_of = std::mem::take(&mut self.idx_of);
+                self.sparse_h = Some(SparseH { gat, idx_of, canary: self.canary });
+            }
+        }
+    }
+    fn finish_all(&mut self) {
+        for zp in &mut self.zg_async {
+            if let Some(z) = zp.take() { let _ = z.finish(); }
+        }
+        for v in &mut self.ckv_async {
+            for cp in v.drain(..) { let _ = cp.finish(); }
+        }
+        self.ensure_tail_ready();
+        if self.comm_active {
+            extern "C" { fn rs_comm_mode(on: i32) -> i32; }
+            assert_eq!(unsafe { rs_comm_mode(0) }, 0, "rs_comm_mode");
+            self.comm_active = false;
+        }
+    }
+}
+impl Drop for SparseEnd {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            self.finish_all();
+        }
+    }
+}
+enum EncOut<'a> {
+    Dense { h: Tensor, pre_mix: Tensor, z: Option<Tensor> },
+    Sparse { end: &'a mut SparseEnd, off: i64 },
+}
+impl EncOut<'_> {
+    fn local_comp_done(&self) -> bool {
+        matches!(self, EncOut::Sparse { end, .. } if end.local_comp_done)
+    }
+    fn wait_and_get_z(&mut self, t: i64) -> Tensor {
+        match self {
+            EncOut::Dense { h, pre_mix, z } => match z {
+                Some(z) => z.shallow_clone(),
+                None => Model::hc_pre(h, pre_mix),
+            },
+            EncOut::Sparse { end, off } => end.wait_and_take_z(*off, t),
+        }
+    }
+    fn ensure_tail_ready(&mut self) {
+        if let EncOut::Sparse { end, .. } = self {
+            end.ensure_tail_ready();
+        }
+    }
+    fn pre_mix_slice(&self, t: i64) -> Tensor {
+        match self {
+            EncOut::Dense { pre_mix, .. } => pre_mix.shallow_clone(),
+            EncOut::Sparse { end, off } => end.p_full.narrow(0, *off, t),
+        }
+    }
+    fn slice_h(&self, lo: i64, len: i64) -> Tensor {
+        match self {
+            EncOut::Dense { h, .. } => h.narrow(0, lo, len).copy(),
+            EncOut::Sparse { end, off } => end.sparse_h.as_ref().expect("SparseEnd not ready").slice_rows(*off, lo, len),
+        }
+    }
+    fn finish_all(&mut self) {
+        if let EncOut::Sparse { end, .. } = self {
+            end.finish_all();
+        }
+    }
+}
 /// The FFN gathers of `Model::ffn_ag_fp8_ok`: per part the act_quant operands of its rows; per MoE group, once the
 /// group's last part is in, this rank's rows routed (zero-padded to the group's row count) and the routing gathered.
-struct FfnQ8 { q: Tensor, s: Tensor, top: Tensor, wts: Tensor, local: Vec<Option<Tensor>>, rows: Vec<(usize, SpPending, SpPending)>, pend: Vec<SpPending> }
+struct FfnQ8 { q: Tensor, s: Tensor, top: Tensor, wts: Tensor, pack_wts: bool, local: Vec<Option<Tensor>>, rows: Vec<(usize, SpPending, SpPending)>, pend: Vec<SpPending> }
 impl FfnQ8 {
-    fn new(m: &Model, moe: &Moe, rows: i64) -> FfnQ8 {
+    fn new(m: &Model, moe: &Moe, rows: i64, parts: &[(i64, i64, i64, i64, i64)]) -> FfnQ8 {
         let (dim, dev) = (m.c.dim, m.dev);
+        // Pack `wts` tightly as [rows, topk] FP32 whenever every part's byte offset & AG payload are 16-byte aligned,
+        // eliminating `k_strided_copy` (narrow+contiguous) and 25% of routing weight AG traffic.
+        let pack_wts = parts.iter().all(|&(a, _, l, _, _)| (a * moe.topk) % 4 == 0 && (l * moe.topk) % 4 == 0);
+        let wts_cols = if pack_wts { moe.topk } else { 8 };
         FfnQ8 { q: Tensor::empty([rows, dim], (Kind::Uint8, dev)), s: Tensor::empty([rows, dim / 32], (Kind::Uint8, dev)),
-                top: Tensor::empty([rows, moe.topk], (Kind::Int64, dev)), wts: Tensor::empty([rows, 8], (Kind::Float, dev)),
-                local: Vec::new(), rows: Vec::new(), pend: Vec::new() }
+                top: Tensor::empty([rows, moe.topk], (Kind::Int64, dev)), wts: Tensor::empty([rows, wts_cols], (Kind::Float, dev)),
+                pack_wts, local: Vec::new(), rows: Vec::new(), pend: Vec::new() }
     }
     /// Part b's local FFN input x2 [l, dim] (its first nr rows real): its operands gathered; its group routed if b is
     /// the group's last part.
@@ -287,14 +424,28 @@ impl FfnQ8 {
         });
         for (i, &j) in mine.iter().enumerate() {
             let (aj, nj, lj, loj, nrj) = parts[j];
-            let tp = Tensor::zeros([lj, moe.topk], (Kind::Int64, m.dev));
-            let wp = Tensor::zeros([lj, 8], (Kind::Float, m.dev));
-            if nrj > 0 {
+            let (tp, wp) = if nrj > 0 {
                 let lg = match &own { Some(o) => o[i].as_ref().unwrap().shallow_clone(), None => logits.as_ref().unwrap().narrow(0, aj + loj - g0, nrj) };
                 let (tj, wj) = prof("moe.route", || super::kern::route(&lg, &moe.bias, moe.topk, m.c.route_scale));
-                let _ = tp.narrow(0, 0, nrj).copy_(&tj);
-                let _ = wp.narrow(0, 0, nrj).narrow(1, 0, moe.topk).copy_(&wj);
-            }
+                let tp = if nrj == lj {
+                    tj
+                } else {
+                    let t0 = Tensor::zeros([lj, moe.topk], (Kind::Int64, m.dev));
+                    let _ = t0.narrow(0, 0, nrj).copy_(&tj);
+                    t0
+                };
+                let wp = if self.pack_wts && nrj == lj {
+                    wj
+                } else {
+                    let w0 = Tensor::zeros([lj, self.wts.size()[1]], (Kind::Float, m.dev));
+                    let _ = w0.narrow(0, 0, nrj).narrow(1, 0, moe.topk).copy_(&wj);
+                    w0
+                };
+                (tp, wp)
+            } else {
+                (Tensor::zeros([lj, moe.topk], (Kind::Int64, m.dev)),
+                 Tensor::zeros([lj, self.wts.size()[1]], (Kind::Float, m.dev)))
+            };
             self.pend.push(SpPending::ag_into(tp, &self.top.narrow(0, aj, rows - aj), nj));
             self.pend.push(SpPending::ag_into(wp, &self.wts.narrow(0, aj, rows - aj), nj));
             self.local[j] = None;
@@ -312,40 +463,52 @@ impl FfnQ8 {
         *PF_NEXT.get_or_init(|| std::env::var("DS41_EXPERT_PREFILL_PF").ok().and_then(|v| v.parse().ok()).unwrap_or(256))
     }
     /// The MoE of the gathered rows [0, t) (the shared expert part by part as each part's rows arrive -- row by row:
+    fn run_shared_slice(m: &Model, moe: &Moe, q: &Tensor, s: &Tensor, ys: &Tensor, use_sh_b16: bool, a: i64, n: i64) {
+        let sm = &moe.shared;
+        prof("moe.shared", || {
+            let mut off = 0i64;
+            while off < n {
+                // Cap single shared-expert slice at 8192 rows so `def_shared` transient `gu + hq/hs` stays <= 48 MiB
+                // while the routed MoE workspace is live (row-independent, 100% 0-ULP identical).
+                let m_sz = (n - off).min(8192);
+                let a0 = a + off;
+                if pf_sh_q8() {
+                    let gu = sm.w13.mm_bf16_q(&q.narrow(0, a0, m_sz), &s.narrow(0, a0, m_sz)).expect("shared expert w13 bf16");
+                    let (hq, hs) = super::kern::swiglu_quant_fp8_b16(&gu, m.c.swiglu_limit);
+                    if use_sh_b16 {
+                        super::kern::fp8_gemm_mx_q_bf16_into(&hq, &hs, &sm.w2.w, &sm.w2.s, &ys.narrow(0, a0, m_sz));
+                    } else {
+                        super::kern::fp8_gemm_mx_q_into(&hq, &hs, &sm.w2.w, &sm.w2.s, &ys.narrow(0, a0, m_sz));
+                    }
+                } else {
+                    let gu = sm.w13.mm_f32_q(&q.narrow(0, a0, m_sz), &s.narrow(0, a0, m_sz)).expect("shared expert: block-scaled GEMM");
+                    super::kern::fp8_gemm_mx_into(&super::kern::swiglu_quant(&gu, m.c.swiglu_limit), &sm.w2.w, &sm.w2.s, &ys.narrow(0, a0, m_sz));
+                }
+                off += m_sz;
+            }
+        });
+    }
+    /// The MoE of the gathered rows [0, t) (the shared expert part by part as each part's rows arrive -- row by row:
     /// the same bits as over all rows; it runs under the later parts' gathers -- then the routed experts once), each
     /// part's reduce-scatter started as soon as its rows are combined (DS41_MOE_RS_PARTS, default on;
-    /// the routed call's combine by row ranges, kern::MoeRows: bitwise the whole call); returns the parts' scatters.
-    fn moe_rs_deferred(self, m: &Model, moe: &Moe, parts: &[(i64, i64, i64, i64, i64)], t: i64, next_layer: usize) -> DeferredRs {
+    /// the routed call's combine by row ranges, kern::MoeRows: bitwise the whole call); returns the parts' scatters
+    /// plus an optional deferred second half of the shared expert (`defer_split > 0`) to overlap on S7 with `b=0` RS on S263.
+    fn moe_rs_deferred(self, m: &Model, moe: &Moe, parts: &[(i64, i64, i64, i64, i64)], t: i64, next_layer: usize, defer_split: usize)
+                       -> (DeferredRs, Option<DeferredShared>) {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let on = *ON.get_or_init(|| std::env::var("DS41_MOE_RS_PARTS").map_or(true, |v| v != "0"));
         let (q, s) = (self.q.narrow(0, 0, t), self.s.narrow(0, 0, t));
-        let sm = &moe.shared;
         let use_sh_b16 = pf_sh_q8() && pf_sh_b16() && on && moe_rs_comb()
             && (m.expert_cache.is_none() || ordered_split());
         let ys = Tensor::empty([t, m.c.dim], (if use_sh_b16 { Kind::BFloat16 } else { Kind::Float }, m.dev));
-        let run_shared = |a: i64, n: i64| {
-            prof("moe.shared", || {
-                if pf_sh_q8() {
-                    // swiglu_quant_fp8 rounds gu to BF16 before SwiGLU -> BF16 w13 output is L0 bit-exact!
-                    let gu = sm.w13.mm_bf16_q(&q.narrow(0, a, n), &s.narrow(0, a, n)).expect("shared expert w13 bf16");
-                    let (hq, hs) = super::kern::swiglu_quant_fp8_b16(&gu, m.c.swiglu_limit);
-                    if use_sh_b16 {
-                        super::kern::fp8_gemm_mx_q_bf16_into(&hq, &hs, &sm.w2.w, &sm.w2.s, &ys.narrow(0, a, n));
-                    } else {
-                        super::kern::fp8_gemm_mx_q_into(&hq, &hs, &sm.w2.w, &sm.w2.s, &ys.narrow(0, a, n));
-                    }
-                } else {
-                    let gu = sm.w13.mm_f32_q(&q.narrow(0, a, n), &s.narrow(0, a, n)).expect("shared expert: block-scaled GEMM");
-                    super::kern::fp8_gemm_mx_into(&super::kern::swiglu_quant(&gu, m.c.swiglu_limit), &sm.w2.w, &sm.w2.s, &ys.narrow(0, a, n));
-                }
-            });
-        };
+        let run_shared = |a: i64, n: i64| Self::run_shared_slice(m, moe, &q, &s, &ys, use_sh_b16, a, n);
+        let mut def_shared: Option<DeferredShared> = None;
         let (split, y_opt, add_rs) = if let (Some(cache), Some(lid)) = (&m.expert_cache, moe.layer_id) {
             let pf_next = Self::prefill_pf_next();
             // Finish routing gathers first so begin_layer_split kicks off NVMe cold-expert reads BEFORE shared experts run!
             for p in self.pend { let _ = p.finish(); }
             let top = self.top.narrow(0, 0, t);
-            let wts = self.wts.narrow(0, 0, t).narrow(1, 0, moe.topk).contiguous();
+            let wts = if self.pack_wts { self.wts.narrow(0, 0, t) } else { self.wts.narrow(0, 0, t).narrow(1, 0, moe.topk).contiguous() };
             let topv: Vec<i64> = Vec::<i64>::try_from(top.to_device(Device::Cpu).view(-1)).unwrap();
             let il = m.sp.i1 - m.sp.i0;
             let split_res = cache.begin_layer_split(lid, &topv);
@@ -390,25 +553,91 @@ impl FfnQ8 {
                 _ => unreachable!(),
             }
         } else {
-            for (b, pq, ps) in self.rows {
+            let coalesce = |segs: &[(i64, i64)]| -> Vec<(i64, i64)> {
+                let mut out: Vec<(i64, i64)> = Vec::new();
+                for &(a, n) in segs {
+                    if let Some(last) = out.last_mut() {
+                        if last.0 + last.1 == a { last.1 += n; continue; }
+                    }
+                    out.push((a, n));
+                }
+                out
+            };
+            let n_rows = self.rows.len();
+            let mut post_runs: Vec<(i64, i64)> = Vec::new();
+            if defer_split > 0 && defer_split < n_rows && on && moe_rs_comb() {
+                // Split shared expert across routed MoE: run parts[0..defer_split] BEFORE up_gemm (overlapping
+                // the tail FFN-AGs on S263), and defer parts[defer_split..] until AFTER down_gemm_v2 so it runs
+                // on S7 in parallel with reduce-scatter(b=0) on S263 (0-ULP identical; disjoint ys row ranges).
+                let mut rows_it = self.rows.into_iter();
+                let mut pre_segs = Vec::with_capacity(defer_split);
+                for _ in 0..defer_split {
+                    let (b, pq, ps) = rows_it.next().unwrap();
+                    let _ = (pq.finish(), ps.finish());
+                    let (a, n, _, _, _) = parts[b];
+                    pre_segs.push((a, n));
+                }
+                for (a, n) in coalesce(&pre_segs) { run_shared(a, n); }
+                let mut post_segs = Vec::with_capacity(n_rows - defer_split);
+                for (b, pq, ps) in rows_it {
+                    let _ = (pq.finish(), ps.finish());
+                    let (a, n, _, _, _) = parts[b];
+                    post_segs.push((a, n));
+                }
+                post_runs = coalesce(&post_segs);
+            } else if n_rows >= 2 {
+                // Coalesce parts[0..len-1] (already gathered during mb=1..3 TOA) into one shared-expert call while
+                // the last part's (xq, xs) all-gather finishes on the comm stream, cutting shared weight reads 4x -> 2x.
+                let mut rows_it = self.rows.into_iter();
+                let mut pre_segs = Vec::with_capacity(n_rows - 1);
+                for _ in 0..(n_rows - 1) {
+                    let (b, pq, ps) = rows_it.next().unwrap();
+                    let _ = (pq.finish(), ps.finish());
+                    let (a, n, _, _, _) = parts[b];
+                    pre_segs.push((a, n));
+                }
+                for (a, n) in coalesce(&pre_segs) { run_shared(a, n); }
+                let (b_last, pq, ps) = rows_it.next().unwrap();
                 let _ = (pq.finish(), ps.finish());
-                let (a, n, _, _, _) = parts[b];
+                let (a, n, _, _, _) = parts[b_last];
                 run_shared(a, n);
+            } else {
+                for (b, pq, ps) in self.rows {
+                    let _ = (pq.finish(), ps.finish());
+                    let (a, n, _, _, _) = parts[b];
+                    run_shared(a, n);
+                }
             }
             for p in self.pend { let _ = p.finish(); }
             let top = self.top.narrow(0, 0, t);
-            let wts = self.wts.narrow(0, 0, t).narrow(1, 0, moe.topk).contiguous();
+            let wts = if self.pack_wts { self.wts.narrow(0, 0, t) } else { self.wts.narrow(0, 0, t).narrow(1, 0, moe.topk).contiguous() };
             let p = moe.experts.packed.as_ref().unwrap();
             let w = [&p[0], &p[1], &p[2], &p[3], &p[4], &p[5]];
             let sp = if on { prof("moe.experts", || super::kern::moe_mx_q_rows(&q, &s, &top, &wts, w, !moe_rs_comb())) } else { None };
-            let y = if sp.is_none() { let ysf = ys.to_kind(Kind::Float); Some(prof("moe.experts", || super::kern::moe_mx_q(&q, &s, &top, &wts, w, Some(&ysf)))) } else { None };
+            let y = if sp.is_none() {
+                for (a, n) in post_runs.drain(..) { run_shared(a, n); }
+                let ysf = ys.to_kind(Kind::Float);
+                Some(prof("moe.experts", || super::kern::moe_mx_q(&q, &s, &top, &wts, w, Some(&ysf))))
+            } else { None };
+            if !post_runs.is_empty() {
+                def_shared = Some(DeferredShared { q: q.shallow_clone(), s: s.shallow_clone(), ys: ys.shallow_clone(), runs: post_runs, use_sh_b16 });
+            }
             (sp, y, ys)
         };
-        match split {
+        let drs = match split {
             // the combine inside each part's reduce-scatter (DS41_MOE_RS_COMB, default on), else by row ranges before it
             Some(mr) if moe_rs_comb() => DeferredRs::Comb { mr, add_rs },
             Some(mr) => DeferredRs::CombSplit { mr, add_rs },
             None => DeferredRs::Plain { y: y_opt.unwrap() },
+        };
+        (drs, def_shared)
+    }
+}
+struct DeferredShared { q: Tensor, s: Tensor, ys: Tensor, runs: Vec<(i64, i64)>, use_sh_b16: bool }
+impl DeferredShared {
+    fn run(self, m: &Model, moe: &Moe) {
+        for (a, n) in self.runs {
+            FfnQ8::run_shared_slice(m, moe, &self.q, &self.s, &self.ys, self.use_sh_b16, a, n);
         }
     }
 }
@@ -871,11 +1100,11 @@ pub fn engram_async_min() -> i64 { static E: std::sync::OnceLock<i64> = std::syn
 fn overlap_rows() -> i64 { static E: std::sync::OnceLock<i64> = std::sync::OnceLock::new(); *E.get_or_init(|| std::env::var("DS41_OVERLAP_ROWS").ok().and_then(|v| v.parse().ok()).unwrap_or(512)) }
 /// DS41_CED_SUB (4096; 0 off): prefill_ced runs longer pieces as sub-chunks of this many tokens (the serving chunk can
 /// then be a multiple: DS41_PREFILL_CHUNK); DS41_CED_PAIR=0: the sub-chunks one by one (no shared MoE call).
-fn ced_sub() -> usize { static E: std::sync::OnceLock<usize> = std::sync::OnceLock::new(); *E.get_or_init(|| std::env::var("DS41_CED_SUB").ok().and_then(|v| v.parse().ok()).unwrap_or(4096)) }
+pub(super) fn ced_sub() -> usize { static E: std::sync::OnceLock<usize> = std::sync::OnceLock::new(); *E.get_or_init(|| std::env::var("DS41_CED_SUB").ok().and_then(|v| v.parse().ok()).unwrap_or(4096)) }
 fn pair_on() -> bool { static E: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *E.get_or_init(|| std::env::var("DS41_CED_PAIR").map_or(true, |v| v != "0")) }
 /// DS41_CED_GROUP (4 when DS41_CED_PAIR != 0; 1 off): max consecutive sub-chunks grouped in prefill_ced_group
 /// (4 x 4096 = 16384 tokens: 8 overlapped 2048-row micro-batches, one routed-expert weight pass per 16K).
-fn ced_group() -> usize {
+pub(super) fn ced_group() -> usize {
     static E: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *E.get_or_init(|| if !pair_on() { 1 } else { std::env::var("DS41_CED_GROUP").ok().and_then(|v| v.parse().ok()).unwrap_or(4).max(1) })
 }
@@ -1798,13 +2027,73 @@ impl Model {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         *ON.get_or_init(|| std::env::var("DS41_SP_EMBED_RS").map_or(true, |v| v != "0"))
     }
+    /// Launch per-part vocab-sliced embedding + async BF16 reduce-scatters on Stream 263 (comm_mode=1),
+    /// returning `Some(pends)` when async comm_mode is active so CPU work (e.g. `push_hashes`) can overlap
+    /// with the GPU embed + RDMA transfers before calling `sp_embed_finish`.
+    /// Launch part 0's vocab-sliced embedding + async BF16 reduce-scatter under `rs_comm_mode(1)` so CPU hashing
+    /// (`push_hashes`) hides part 0's RS, while parts 1..np are launched lazily inside Layer 0's attention on S263
+    /// (zero upfront stall and zero full-chunk embed buffer peak).
+    fn sp_embed_start_one(&self, ids: &Tensor, part0: SpPart) -> Option<SpPending> {
+        extern "C" { fn rs_comm_mode(on: i32) -> i32; }
+        if !Self::sp_embed_rs_on() || !Self::rdma_arn_on() { return None; }
+        let fused = ops_fused() && self.embed.kind() == Kind::BFloat16 && self.embed.is_contiguous() && self.c.dim % 8 == 0;
+        if !fused { return None; }
+        if unsafe { rs_comm_mode(1) } != 0 { return None; }
+        let (a, n, l, _, _) = part0;
+        let ep = super::kern::embed_slice_b16(&self.embed, &ids.narrow(0, a, n), self.sp.v0, self.sp.v1 - self.sp.v0);
+        Some(SpPending::rs(ep, l))
+    }
+    fn sp_embed_start(&self, ids: &Tensor, parts: &[(i64, i64, i64, i64, i64)]) -> Option<Vec<SpPending>> {
+        extern "C" { fn rs_comm_mode(on: i32) -> i32; }
+        if !Self::sp_embed_rs_on() || parts.len() < 2 || !Self::rdma_arn_on() { return None; }
+        let fused = ops_fused() && self.embed.kind() == Kind::BFloat16 && self.embed.is_contiguous() && self.c.dim % 8 == 0;
+        if unsafe { rs_comm_mode(1) } != 0 { return None; }
+        let mut pends = Vec::with_capacity(parts.len());
+        if fused {
+            for &(a, n, l, _, _) in parts {
+                let ep = super::kern::embed_slice_b16(&self.embed, &ids.narrow(0, a, n), self.sp.v0, self.sp.v1 - self.sp.v0);
+                pends.push(SpPending::rs(ep, l));
+            }
+        } else {
+            let local = ids - self.sp.v0;
+            let ok = local.ge(0).logical_and(&local.lt(self.sp.v1 - self.sp.v0));
+            let rows = self.embed.index_select(0, &local.clamp(0, self.sp.v1 - self.sp.v0 - 1));
+            let e = (rows * ok.unsqueeze(-1).to_kind(Kind::BFloat16)).contiguous();
+            for &(a, n, l, _, _) in parts {
+                pends.push(SpPending::rs(e.narrow(0, a, n), l));
+            }
+        }
+        Some(pends)
+    }
+    fn sp_embed_finish(&self, pends: Vec<SpPending>) -> Vec<Tensor> {
+        extern "C" { fn rs_comm_mode(on: i32) -> i32; }
+        let fast_rep = self.c.hc == 4 && ops_fused() && self.c.dim % 8 == 0;
+        let mut out = Vec::with_capacity(pends.len());
+        for p in pends {
+            let x = p.finish();
+            out.push(if fast_rep { super::kern::repeat_hc4_b16(&x) } else { x.unsqueeze(1).repeat([1, self.c.hc, 1]) });
+        }
+        assert_eq!(unsafe { rs_comm_mode(0) }, 0, "rs_comm_mode");
+        out
+    }
     fn sp_embed_parts(&self, ids: &Tensor, parts: &[(i64, i64, i64, i64, i64)]) -> Option<Vec<Tensor>> {
         if !Self::sp_embed_rs_on() { return None; }
-        let local = ids - self.sp.v0;
-        let ok = local.ge(0).logical_and(&local.lt(self.sp.v1 - self.sp.v0));
-        let rows = self.embed.index_select(0, &local.clamp(0, self.sp.v1 - self.sp.v0 - 1));
-        let e = (rows * ok.unsqueeze(-1).to_kind(Kind::BFloat16)).contiguous();
-        Some(parts.iter().map(|&(a, n, l, _, _)| sp_rs(&e.narrow(0, a, n), l).unsqueeze(1).repeat([1, self.c.hc, 1])).collect())
+        if let Some(pends) = self.sp_embed_start(ids, parts) {
+            return Some(self.sp_embed_finish(pends));
+        }
+        let e = if ops_fused() && self.embed.kind() == Kind::BFloat16 && self.embed.is_contiguous() && self.c.dim % 8 == 0 {
+            super::kern::embed_slice_b16(&self.embed, ids, self.sp.v0, self.sp.v1 - self.sp.v0)
+        } else {
+            let local = ids - self.sp.v0;
+            let ok = local.ge(0).logical_and(&local.lt(self.sp.v1 - self.sp.v0));
+            let rows = self.embed.index_select(0, &local.clamp(0, self.sp.v1 - self.sp.v0 - 1));
+            (rows * ok.unsqueeze(-1).to_kind(Kind::BFloat16)).contiguous()
+        };
+        let fast_rep = self.c.hc == 4 && ops_fused() && self.c.dim % 8 == 0;
+        Some(parts.iter().map(|&(a, n, l, _, _)| {
+            let x = sp_rs(&e.narrow(0, a, n), l);
+            if fast_rep { super::kern::repeat_hc4_b16(&x) } else { x.unsqueeze(1).repeat([1, self.c.hc, 1]) }
+        }).collect())
     }
 
     /// Logits [T, vocab] FP32 of the final hidden states x [T, dim] (rank slices assembled by a zero-padded sum).
@@ -1946,13 +2235,22 @@ impl Model {
     /// Appends `ids` to the sequence's n-gram history; the engram hash ids [engram layer][T * cols].
     pub(super) fn push_hashes(&self, seq: &mut Seq, ids: &[i64]) -> Vec<Vec<i64>> {
         let Some(hs) = &self.hash else { return Vec::new() };
-        let mut hashes = vec![Vec::with_capacity(ids.len() * hs.cols()); hs.layer_ids.len()];
-        for &id in ids {
-            seq.hist.push(hs.compress(id));
-            let n = seq.hist.len();
-            hs.at_into(&seq.hist[n.saturating_sub(4)..], &mut hashes);
-        }
-        hashes
+        let start = seq.hist.len();
+        seq.hist.reserve(ids.len());
+        for &id in ids { seq.hist.push(hs.compress(id)); }
+        hs.batch_hashes(&seq.hist, start)
+    }
+
+    /// Push compressed token IDs onto `seq.hist` without running n-gram hashing yet, returning the exact
+    /// `(window, start_in_window)` slice needed by `Hash::batch_hashes` (0-ULP identical to `push_hashes`,
+    /// allowing `prefill_ced_group` to defer the ~3 ms CPU hash until Layer 0's GPU queue is >25 ms deep).
+    fn push_hist_only(&self, seq: &mut Seq, ids: &[i64]) -> Option<(Vec<i64>, usize)> {
+        let hs = self.hash.as_ref()?;
+        let start = seq.hist.len();
+        seq.hist.reserve(ids.len());
+        for &id in ids { seq.hist.push(hs.compress(id)); }
+        let base = start.saturating_sub(3);
+        Some((seq.hist[base..].to_vec(), start - base))
     }
 
     /// Computes engram hash ids for every node of `tree` using each node's exact ancestor token chain
@@ -1984,13 +2282,12 @@ impl Model {
     /// tokens before them) into the page cache in the background (prefill: the next chunk while this one runs).
     pub fn engram_prefetch(&self, prev: &[i64], next: &[i64]) {
         let Some(hs) = &self.hash else { return };
-        let mut hist: Vec<i64> = prev[prev.len().saturating_sub(3)..].iter().map(|&t| hs.compress(t)).collect();
-        let mut per: Vec<Vec<i64>> = vec![Vec::with_capacity(next.len() * hs.cols()); hs.layer_ids.len()];
-        for &id in next {
-            hist.push(hs.compress(id));
-            let n = hist.len();
-            hs.at_into(&hist[n.saturating_sub(4)..], &mut per);
-        }
+        let pslice = &prev[prev.len().saturating_sub(3)..];
+        let start = pslice.len();
+        let mut hist: Vec<i64> = Vec::with_capacity(start + next.len());
+        for &t in pslice { hist.push(hs.compress(t)); }
+        for &id in next { hist.push(hs.compress(id)); }
+        let per = hs.batch_hashes(&hist, start);
         let enc = self.c.n_layers / 2;
         let cols = hs.cols();
         let sub = ced_sub();
@@ -3957,9 +4254,9 @@ impl Model {
         // The fused clamp carries each micro-batch's row base in the offset count pointer (norm_args_off), so the
         // two-micro-batch overlap stays on; only an UNFUSED active clamp (STATS mode / FUSE < 2) must disable it
         // (per-batch z rows would then be locally indexed in the row kernel).
-        let mut z = None;
+        let mut sparse_end = None;
         if self.sp_eligible(t, enc) && two {
-            z = self.encoder_sp2(&mut h, &mut pre_mix, seq, &pos, start, &hashes, enc, last, sp_ids, has_img);
+            sparse_end = self.encoder_sp2(&mut h, &mut pre_mix, seq, &pos, start, &hashes, enc, last, sp_ids, has_img);
         } else if self.sp_eligible(t, enc) {
             self.encoder_sp(&mut h, &mut pre_mix, seq, &pos, start, &hashes, enc);
         } else if overlap_rows() > 0 && t >= 2 * overlap_rows() && self.sp.world > 1 && !crate::ablate::unfused_active() {
@@ -3969,7 +4266,13 @@ impl Model {
                 self.layer_forward(layer, &mut h, &mut pre_mix, seq, &pos, start, &mut sh, &hashes, &mut hid);
             }
         }
-        self.ced_finish(seq, &h, &pre_mix, z, start, t, last, inner, vl, sh, None)
+        let enc_out = match sparse_end.as_mut() {
+            Some(se) => EncOut::Sparse { end: se, off: 0 },
+            None => EncOut::Dense { h: h.shallow_clone(), pre_mix: pre_mix.shallow_clone(), z: None },
+        };
+        let res = self.ced_finish(seq, enc_out, start, t, last, inner, true, vl, sh, None);
+        drop(sparse_end);
+        res
     }
 
     /// prefill_ced_one on a, then on b, bit for bit, both taking the sequence-parallel two-micro-batch encoder: the
@@ -3986,9 +4289,6 @@ impl Model {
         let s0 = seq.pos;
         assert!(s0 + total <= seq.cap, "sequence capacity {} exceeded", seq.cap);
         let pos = Tensor::arange_start(s0, s0 + total, (Kind::Int64, dev));
-        let hs_per: Vec<Vec<Vec<i64>>> = chunks.iter().map(|ch| self.push_hashes(seq, ch)).collect();
-        let n_hl = hs_per[0].len();
-        let hashes: Vec<Vec<i64>> = (0..n_hl).map(|li| hs_per.iter().flat_map(|h| h[li].iter().copied()).collect()).collect();
         let mut parts = Vec::with_capacity(chunks.len() * 2);
         let mut starts = Vec::with_capacity(chunks.len() * 2);
         let mut groups = Vec::with_capacity(chunks.len());
@@ -4004,21 +4304,43 @@ impl Model {
             off += t;
         }
         let (parts, slices) = self.sp_expand_parts(&parts, false);
-        // the later engram layers' rows of this rank's positions across all grouped chunks, in the background
-        if let Some(hs) = &self.hash {
-            let last_h = hs_per.last().unwrap();
-            for (li, &l) in hs.layer_ids.iter().enumerate().skip(1) {
-                if self.layers.iter().any(|x| x.id == l) {
-                    let rows = if l < enc { Self::sp_local_rows(&parts, &hashes[li], hs.cols()) } else { last_h[li].clone() };
-                    let hd = engram::rows_async(&self.tables, l, rows, hs.head_dim);
-                    ENGRAM_PENDING.with(|p| p.borrow_mut().insert(l, hd));
-                }
-            }
-        }
         let _ = seq.vis.take();
         let all_ids: Vec<i64> = chunks.iter().flat_map(|ch| ch.iter().copied()).collect();
-        let hs0 = self.sp_embed_parts(&Tensor::from_slice(&all_ids).to_device(dev), &parts);
-        let mut h = if hs0.is_some() { Tensor::new() } else {
+        let ids_t = Tensor::from_slice(&all_ids).to_device(dev);
+        // Launch ONLY part 0's GPU embedding + async RDMA reduce-scatter FIRST; defer CPU n-gram hashing
+        // (`batch_hashes`, ~3 ms) into Layer 0's ~25 ms MoE GPU window when Layer 0 has no Engram (always true
+        // on DS41 where engram_layers=[1,14]), eliminating the ~33 ms `embed_slice -> k_fill` CPU bubble.
+        let emb_lazy_p0 = if slices == 1 && parts.len() >= 2 { self.sp_embed_start_one(&ids_t, parts[0]) } else { None };
+        let emb_pend = if emb_lazy_p0.is_none() { self.sp_embed_start(&ids_t, &parts) } else { None };
+        let defer_hash = self.hash.as_ref().is_some_and(|hs| !hs.layer_ids.contains(&0));
+        let (hashes, def_hash) = if defer_hash {
+            let dh = self.push_hist_only(seq, &all_ids).map(|(hw, hstart)| (hw, hstart, chunks.last().unwrap().len()));
+            (Vec::new(), dh)
+        } else {
+            let hs_per: Vec<Vec<Vec<i64>>> = chunks.iter().map(|ch| self.push_hashes(seq, ch)).collect();
+            let n_hl = hs_per[0].len();
+            let hashes: Vec<Vec<i64>> = (0..n_hl).map(|li| hs_per.iter().flat_map(|h| h[li].iter().copied()).collect()).collect();
+            if let Some(hs) = &self.hash {
+                let last_h = hs_per.last().unwrap();
+                for (li, &l) in hs.layer_ids.iter().enumerate().skip(1) {
+                    if self.layers.iter().any(|x| x.id == l) {
+                        let rows = if l < enc { Self::sp_local_rows(&parts, &hashes[li], hs.cols()) } else { last_h[li].clone() };
+                        let hd = engram::rows_async(&self.tables, l, rows, hs.head_dim);
+                        ENGRAM_PENDING.with(|p| p.borrow_mut().insert(l, hd));
+                    }
+                }
+            }
+            (hashes, None)
+        };
+        let hs0 = if emb_lazy_p0.is_some() {
+            None
+        } else {
+            match emb_pend {
+                Some(pends) => Some(self.sp_embed_finish(pends)),
+                None => self.sp_embed_parts(&ids_t, &parts),
+            }
+        };
+        let mut h = if emb_lazy_p0.is_some() || hs0.is_some() { Tensor::new() } else {
             let emb = |ids: &[i64]| self.embed_vis(&Tensor::from_slice(ids).to_device(dev), None, false).unsqueeze(1).repeat([1, c.hc, 1]);
             let embs: Vec<Tensor> = chunks.iter().map(|ch| emb(ch)).collect();
             Tensor::cat(&embs, 0)
@@ -4026,7 +4348,10 @@ impl Model {
         let vl = vl_set(None);
         let mut pre_mix = Tensor::zeros([total, c.hc], (Kind::Float, dev));
         let _ = pre_mix.narrow(1, 0, 1).fill_(1.0);
-        let z = self.encoder_sp_parts(&mut h, &mut pre_mix, seq, &pos, &parts, &starts, &hashes, enc, last, &groups, hs0, slices);
+        let mut sparse_end = self.encoder_sp_parts(
+            &mut h, &mut pre_mix, seq, &pos, &parts, &starts, &hashes, def_hash, enc, last, &groups, hs0,
+            emb_lazy_p0.map(|p0| (&ids_t, p0)), slices,
+        );
         // DS41_INV_CNT: each chunk's own encoder counts for ced_finish
         let own = |o: i64, n: i64| gate_cnt().filter(|_| super::kern::inv_cnt_on()).map(|c| c.narrow(0, o, n).copy());
         let cnts: Vec<Option<Tensor>> = groups.iter().map(|&(o, t)| own(o, t)).collect();
@@ -4039,86 +4364,140 @@ impl Model {
         let mut out = None;
         let mut vl_opt = Some(vl);
         let ng = groups.len();
+        let w = c.window;
         for (gi, (&(o, t), oc)) in groups.iter().zip(cnts).enumerate() {
             let is_last_g = gi + 1 == ng;
+            let rem_after: i64 = groups[gi + 1..].iter().map(|g| g.1).sum();
+            let next_short = gi + 1 < ng && groups[gi + 1].1 < w;
+            let ck_needs_tail = seq.ck_req.iter().any(|&p| p > s0 + o + t && p < s0 + o + t + w);
+            let need_tail = is_last_g || rem_after < w || next_short || ck_needs_tail;
             let v = vl_opt.take().unwrap_or_else(|| vl_set(None));
+            let enc_out = match sparse_end.as_mut() {
+                Some(se) => EncOut::Sparse { end: se, off: o },
+                None => EncOut::Dense { h: h.narrow(0, o, t), pre_mix: pre_mix.narrow(0, o, t), z: None },
+            };
             out = self.ced_finish(
                 seq,
-                &h.narrow(0, o, t),
-                &pre_mix.narrow(0, o, t),
-                z.as_ref().map(|z| z.narrow(0, o, t)),
+                enc_out,
                 s0 + o,
                 t,
                 last && is_last_g,
                 if is_last_g { inner } else { true },
+                need_tail,
                 v,
                 Shared::default(),
                 oc,
             );
         }
+        drop(sparse_end);
         out
     }
 
-    /// The end of a CED prefill chunk after its encoder layers (h / pre_mix the chunk's encoder output): the decoder's
-    /// KV source over the chunk, the encoder tail and the checkpoints inside it, and with `last` the decoder replay.
+    /// The end of a CED prefill chunk after its encoder layers: the decoder's KV source over the chunk, the encoder
+    /// tail and the checkpoints inside it, and with `last` the decoder replay.
     /// `sh`: the chunk's shared state after its encoder layers (the KV source's compressor reads it).
     #[allow(clippy::too_many_arguments)]
-    /// `z`: hc_pre(h, pre_mix) when the encoder computed it (encoder_sp_parts: then h holds only the rows read below).
-    #[allow(clippy::too_many_arguments)]
-    fn ced_finish(&self, seq: &mut Seq, h: &Tensor, pre_mix: &Tensor, z: Option<Tensor>, start: i64, t: i64, last: bool, inner: bool, vl: VlGuard, mut sh: Shared,
+    fn ced_finish(&self, seq: &mut Seq, mut enc_out: EncOut<'_>, start: i64, t: i64, last: bool, inner: bool, need_tail: bool, vl: VlGuard, mut sh: Shared,
                   own_cnt: Option<Tensor>) -> Option<Tensor> {
         let c = &self.c;
         let dev = self.dev;
         let enc = (c.n_layers / 2) as usize;
-        // the decoder's global KV: its KV source compresses the encoder output (the source's attention input)
-        for layer in self.layers.iter().filter(|l| l.id >= enc && c.is_kv_source(l.id)) {
-            let x = rmsn(&match &z { Some(z) => z.shallow_clone(), None => Self::hc_pre(h, pre_mix) }, &layer.attn_norm, c.norm_eps);
-            prof("attn.compress", || self.compress(layer, &x, seq, start, &x, &mut sh));
+        // the decoder's global KV: its KV source compresses the encoder output (the source's attention input).
+        // Under `EncOut::Sparse`, when SP-local decoder compression ran inside `encoder_sp_parts`, `seq.ckv`/`seq.ikv`
+        // are already populated in flight on S263; otherwise only wait for this group's `zg_async` parts so later
+        // groups' `zg_async`, `pg_async`, and `gat_pend` finish on S263 in parallel with this group's `compress` on S7.
+        if enc_out.local_comp_done() {
+            seq.hw = seq.hw.max(start + t);
+        } else {
+            let z_for_comp = enc_out.wait_and_get_z(t);
+            for layer in self.layers.iter().filter(|l| l.id >= enc && c.is_kv_source(l.id)) {
+                let x = rmsn(&z_for_comp, &layer.attn_norm, c.norm_eps);
+                prof("attn.compress", || self.compress(layer, &x, seq, start, &x, &mut sh));
+            }
+            drop(z_for_comp);
         }
         let w = c.window;
-        // The clamp's count gate (SPARK_ABLATE_CLAMP_MIN > 1, crate::ablate) counts per row the triggered sites of one
-        // forward pass, from layer 0's attention input on; a site edits a row once the row's count reaches m. Under CED a
-        // position's pass is split: its encoder layers run in its prompt chunk, its decoder layers in the closing replay
-        // below, which reads the counters of rows [0, r) without a reset. DS41_INV_CNT (default on; 0: the previous
-        // behaviour): those rows get each replayed position's own encoder count (carried with the encoder tail, through
-        // chunks and prefix-cache checkpoints), i.e. what one uninterrupted pass over the prompt counts. Before, the
-        // replay read rows [0, r) as left by the last GPU pass -- this chunk's FIRST rows (not the replayed positions)
-        // and, when the chunk is shorter than the replay window (the prefix-cache cut before the last token, a restored
-        // checkpoint), rows of the previous pass on the GPU: another sequence's chunk or decode step, a previous request.
         let gate = gate_cnt().filter(|_| super::kern::inv_cnt_on());
-        let tc = gate.as_ref().map(|cnt| {
-            let mine = own_cnt.unwrap_or_else(|| cnt.narrow(0, 0, t).copy());
-            match seq.ced_cnt.take() {
-                Some((pc, end)) if end == start && seq.ced_tail.as_ref().is_some_and(|x| x.2 == start) => Tensor::cat(&[pc, mine], 0),
-                // a contiguous encoder tail whose counts are unknown (never: every tail is saved with its counts while
-                // DS41_INV_CNT is on): zeros
-                _ => match &seq.ced_tail {
-                    Some((th, _, end)) if *end == start => Tensor::cat(&[Tensor::zeros([th.size()[0]], (Kind::Int, dev)), mine], 0),
-                    _ => mine,
-                },
-            }
-        });
-        let (th, tp) = match seq.ced_tail.take() {
-            Some((th, tp, end)) if end == start => (Tensor::cat(&[th, h.shallow_clone()], 0), Tensor::cat(&[tp, pre_mix.shallow_clone()], 0)),
-            _ => (h.shallow_clone(), pre_mix.shallow_clone()),
+        let prev_tail = match seq.ced_tail.take() {
+            Some((th, tp, end)) if end == start => Some((th, tp)),
+            _ => None,
         };
-        let n = th.size()[0];
-        // checkpoint positions inside the chunk: the encoder tail a chunk ending there leaves
-        for p in seq.ck_req.clone() {
-            if p > start && (p < start + t || (inner && p == start + t)) {
-                let e = n - (start + t - p);
-                let k = e.min(w);
-                let cap = seq.ck_cap.entry(p).or_default();
-                cap.ced = Some((th.narrow(0, e - k, k).copy(), tp.narrow(0, e - k, k).copy()));
-                cap.cnt = tc.as_ref().map(|c| c.narrow(0, e - k, k).copy());
+        let (prev_cnt, mine_cnt) = match &gate {
+            Some(cnt) => {
+                let mine = own_cnt.unwrap_or_else(|| cnt.narrow(0, 0, t).copy());
+                let prev = match seq.ced_cnt.take() {
+                    Some((pc, end)) if end == start && prev_tail.is_some() => Some(pc),
+                    _ => prev_tail.as_ref().map(|(th, _)| Tensor::zeros([th.size()[0]], (Kind::Int, dev))),
+                };
+                (prev, Some(mine))
             }
+            None => (None, None),
+        };
+        let tail_slice_t = |prev: Option<&Tensor>, cur: &Tensor, end_in_cur: i64| -> Tensor {
+            let p0 = prev.map_or(0, |x| x.size()[0]);
+            let keep = (p0 + end_in_cur).min(w);
+            if end_in_cur >= keep {
+                cur.narrow(0, end_in_cur - keep, keep).copy()
+            } else {
+                let from_prev = keep - end_in_cur;
+                let pv = prev.unwrap();
+                if end_in_cur == 0 {
+                    pv.narrow(0, p0 - from_prev, from_prev).copy()
+                } else {
+                    Tensor::cat(&[pv.narrow(0, p0 - from_prev, from_prev), cur.narrow(0, 0, end_in_cur)], 0)
+                }
+            }
+        };
+        let ck_hits: Vec<i64> = seq.ck_req.iter().copied()
+            .filter(|&p| p > start && (p < start + t || (inner && p == start + t)))
+            .collect();
+        if !ck_hits.is_empty() || need_tail {
+            enc_out.ensure_tail_ready();
+            let tail_slice_h = |prev: Option<&Tensor>, eo: &EncOut<'_>, end_in_cur: i64| -> Tensor {
+                let p0 = prev.map_or(0, |x| x.size()[0]);
+                let keep = (p0 + end_in_cur).min(w);
+                if end_in_cur >= keep {
+                    eo.slice_h(end_in_cur - keep, keep)
+                } else {
+                    let from_prev = keep - end_in_cur;
+                    let pv = prev.unwrap();
+                    if end_in_cur == 0 {
+                        pv.narrow(0, p0 - from_prev, from_prev).copy()
+                    } else {
+                        Tensor::cat(&[pv.narrow(0, p0 - from_prev, from_prev), eo.slice_h(0, end_in_cur)], 0)
+                    }
+                }
+            };
+            let pm = enc_out.pre_mix_slice(t);
+            for p in ck_hits {
+                let e_cur = p - start;
+                let cap = seq.ck_cap.entry(p).or_default();
+                cap.ced = Some((
+                    tail_slice_h(prev_tail.as_ref().map(|x| &x.0), &enc_out, e_cur),
+                    tail_slice_t(prev_tail.as_ref().map(|x| &x.1), &pm, e_cur),
+                ));
+                cap.cnt = mine_cnt.as_ref().map(|mc| tail_slice_t(prev_cnt.as_ref(), mc, e_cur));
+            }
+            if need_tail {
+                seq.ced_tail = Some((
+                    tail_slice_h(prev_tail.as_ref().map(|x| &x.0), &enc_out, t),
+                    tail_slice_t(prev_tail.as_ref().map(|x| &x.1), &pm, t),
+                    start + t,
+                ));
+                seq.ced_cnt = mine_cnt.as_ref().map(|mc| (tail_slice_t(prev_cnt.as_ref(), mc, t), start + t));
+            } else {
+                seq.ced_tail = None;
+                seq.ced_cnt = None;
+            }
+        } else {
+            seq.ced_tail = None;
+            seq.ced_cnt = None;
         }
-        let keep = n.min(w);
-        seq.ced_tail = Some((th.narrow(0, n - keep, keep).copy(), tp.narrow(0, n - keep, keep).copy(), start + t));
-        seq.ced_cnt = tc.as_ref().map(|c| (c.narrow(0, n - keep, keep).copy(), start + t));
         seq.pos += t;
         drop(vl);
         if !last { return None; }
+        // Close async comm_mode cleanly before decoder replay runs `layer_forward`.
+        enc_out.finish_all();
         let end = seq.pos;
         let (th, tp, _) = seq.ced_tail.as_ref().unwrap();
         let have = th.size()[0];
@@ -4267,14 +4646,18 @@ impl Model {
             && !(self.mtp.is_some() && self.c.dspark_targets.iter().any(|&l| l < enc))
     }
 
+    /// Unpadded engram key/value projection for rows `[r0, r0 + nr)` of this rank's local engram rows.
+    fn sp_engram_kv_raw(&self, e: &Engram, er: &ERows, r0: i64, nr: i64) -> Tensor {
+        match er {
+            ERows::Bf16(r) => e.full.mm(&r.narrow(0, r0, nr)),
+            ERows::Q(q, s) => { let (q, s) = (q.narrow(0, r0, nr), s.narrow(0, r0, nr)); e.full.mm_bf16_q(&q, &s).unwrap_or_else(|| e.full.mm(&engram::dequant(&q, &s))) }
+        }
+    }
     /// The engram key / value rows of a rank's share (encoder_sp): rows [r0, r0 + nr) of the chunk's engram rows projected
     /// by the whole wkv, rounded to BF16, padded with zero rows to l -- the BF16 all-reduce of the zero-padded column
     /// shares gives each element its one rank's BF16 value plus zeros, i.e. that value with -0 turned into +0 (the + 0).
     fn sp_engram_kv(&self, e: &Engram, er: &ERows, r0: i64, nr: i64, l: i64) -> Tensor {
-        let kv = match er {
-            ERows::Bf16(r) => e.full.mm(&r.narrow(0, r0, nr)),
-            ERows::Q(q, s) => { let (q, s) = (q.narrow(0, r0, nr), s.narrow(0, r0, nr)); e.full.mm_bf16_q(&q, &s).unwrap_or_else(|| e.full.mm(&engram::dequant(&q, &s))) }
-        };
+        let kv = self.sp_engram_kv_raw(e, er, r0, nr);
         if nr == l { return kv; }
         let out = Tensor::zeros([l, kv.size()[1]], (Kind::BFloat16, self.dev));
         let _ = out.narrow(0, 0, nr).copy_(&kv);
@@ -4305,7 +4688,6 @@ impl Model {
             super::kern::rms_norm_cl_q8(&x.narrow(0, 0, nr), ln, eps, None, l, want_y)
         }
     }
-
     /// After a sequence-parallel encoder with the clamp's count gate: each rank counted its own rows only; gather the
     /// counters of the pass's rows [a, a + n) of every part (a, n, l, lo, nr) back from their owners, so the decoder
     /// replay (no count reset) sees the counts every rank would have had.
@@ -4432,13 +4814,16 @@ impl Model {
     ///   A: front, gather, attention, scatter.. | B: (FFN scatter of the last layer) front, gather, attention, scatter..
     ///   | A: post, FFN front, gather | B: post, FFN front, gather | MoE, scatter A.., scatter B.. | A: post.
     #[allow(clippy::too_many_arguments)]
-    fn encoder_sp2(&self, h: &mut Tensor, pre_mix: &mut Tensor, seq: &mut Seq, pos: &Tensor, start: i64, hashes: &[Vec<i64>], enc: usize, last: bool, ids: Option<&Tensor>, has_img: bool) -> Option<Tensor> {
+    fn encoder_sp2(&self, h: &mut Tensor, pre_mix: &mut Tensor, seq: &mut Seq, pos: &Tensor, start: i64, hashes: &[Vec<i64>], enc: usize, last: bool, ids: Option<&Tensor>, has_img: bool) -> Option<SparseEnd> {
         let t = pre_mix.size()[0];
         let ta = t / 2;
         let parts = [self.sp_part(0, ta), self.sp_part(ta, t - ta)];
         let (parts, slices) = self.sp_expand_parts(&parts, has_img);
-        let hs0 = ids.and_then(|ids| self.sp_embed_parts(ids, &parts));
-        self.encoder_sp_parts(h, pre_mix, seq, pos, &parts, &[start, start + ta], hashes, enc, last, &[(0, t)], hs0, slices)
+        let emb_lazy = if slices == 1 && parts.len() >= 2 {
+            ids.and_then(|ids_t| self.sp_embed_start_one(ids_t, parts[0]).map(|p0| (ids_t, p0)))
+        } else { None };
+        let hs0 = if emb_lazy.is_some() { None } else { ids.and_then(|ids| self.sp_embed_parts(ids, &parts)) };
+        self.encoder_sp_parts(h, pre_mix, seq, pos, &parts, &[start, start + ta], hashes, None, enc, last, &[(0, t)], hs0, emb_lazy, slices)
     }
 
     /// The sequence-parallel share of the part of `n` rows at row `a` of a pass: (a, n, rows per rank l, this rank's
@@ -4468,8 +4853,11 @@ impl Model {
     /// reduce-scatters back, the last part's under the next layer's fronts.
     #[allow(clippy::too_many_arguments)]
     /// `hs0`: this rank's input rows of every part (sp_embed_parts; then h is not read).
+    /// `embed_lazy`: optional `(ids_t, part0_rs)` when `sp_embed_start_one` started part 0 under `rs_comm_mode(1)` so
+    /// parts `1..np` can be launched lazily during Layer 0's attention on S263.
     fn encoder_sp_parts(&self, h: &mut Tensor, pre_mix: &mut Tensor, seq: &mut Seq, pos: &Tensor, parts: &[(i64, i64, i64, i64, i64)], starts: &[i64],
-                        hashes: &[Vec<i64>], enc: usize, last: bool, groups: &[(i64, i64)], hs0: Option<Vec<Tensor>>, slices: usize) -> Option<Tensor> {
+                        hashes: &[Vec<i64>], mut deferred_hash: Option<(Vec<i64>, usize, usize)>, enc: usize, last: bool, groups: &[(i64, i64)], hs0: Option<Vec<Tensor>>,
+                        embed_lazy: Option<(&Tensor, SpPending)>, slices: usize) -> Option<SparseEnd> {
         extern "C" { fn rs_comm_mode(on: i32) -> i32; }
         let c = &self.c;
         let t = pre_mix.size()[0];
@@ -4485,7 +4873,41 @@ impl Model {
         };
         static NOTE: std::sync::Once = std::sync::Once::new();
         NOTE.call_once(|| if self.sp.rank == 0 { eprintln!("[ds41] sequence-parallel encoder, micro-batches: {t} rows, {:?} per rank", parts.iter().map(|p| p.2).collect::<Vec<_>>()); });
-        let mut hs: Vec<Tensor> = match hs0 { Some(v) => v, None => (0..np).map(|b| local(h, b)).collect() };
+        let defer = sp_defer();
+        let interleave = sp_sched();
+        let front_pipe = defer && interleave && sp_front_pipe() && np >= 2;
+        assert_eq!(unsafe { rs_comm_mode(1) }, 0, "rs_comm_mode");
+        let fast_rep = c.hc == 4 && ops_fused() && c.dim % 8 == 0;
+        let l0_toa_ok = self.layers.iter().find(|l| l.id == 0).is_some_and(|l0| {
+            pf_toa_on(self.sp.world) && (self.sp.world == 2 || self.sp.world == 3)
+                && slices == 1 && l0.attn.toa.is_some()
+                && gemv_on() && wo_a_grouped() && wo_a_q8_on() && !wo_a_mma() && moe_mx_on() && self.attn_raq_on() && pf_woa_mx()
+                && parts.iter().all(|p| p.2 > 64 && p.1 > 64 && p.4 > 64)
+        });
+        let mut embed_ids_lazy: Option<&Tensor> = None;
+        let mut emb_pend: Vec<Option<SpPending>> = (0..np).map(|_| None).collect();
+        let mut hs: Vec<Tensor> = match (embed_lazy, hs0) {
+            (Some((ids_ref, p0)), _) if front_pipe && l0_toa_ok => {
+                embed_ids_lazy = Some(ids_ref);
+                emb_pend[0] = Some(p0);
+                (0..np).map(|_| Tensor::new()).collect()
+            }
+            (Some((ids_ref, p0)), _) => {
+                // Non-TOA / non-front_pipe fallback: finish part 0 and eagerly launch+finish parts 1..np.
+                let mut pends = Vec::with_capacity(np);
+                pends.push(p0);
+                for &(a, n, l, _, _) in &parts[1..] {
+                    let ep = super::kern::embed_slice_b16(&self.embed, &ids_ref.narrow(0, a, n), self.sp.v0, self.sp.v1 - self.sp.v0);
+                    pends.push(SpPending::rs(ep, l));
+                }
+                pends.into_iter().map(|p| {
+                    let x = p.finish();
+                    if fast_rep { super::kern::repeat_hc4_b16(&x) } else { x.unsqueeze(1).repeat([1, c.hc, 1]) }
+                }).collect()
+            }
+            (None, Some(v)) => v,
+            (None, None) => (0..np).map(|b| local(h, b)).collect(),
+        };
         let mut pms: Vec<Tensor> = (0..np).map(|b| local(pre_mix, b)).collect();
         *h = Tensor::new();   // (the whole stream is rebuilt at the end: not held through the layers)
         let img: Vec<Option<Tensor>> = (0..np).map(|b| vl_rows(0, t, true).map(|m| local(&m, b))).collect();
@@ -4502,15 +4924,7 @@ impl Model {
         // the gathered FFN inputs: part b's gather writes w l_b rows at its row a_b (in issue order, over the earlier
         // parts' padding rows)
         let x2rows = parts.iter().map(|p| p.0 + self.sp.world as i64 * p.2).max().unwrap();
-        assert_eq!(unsafe { rs_comm_mode(1) }, 0, "rs_comm_mode");
         DEFER_AR.with(|d| d.set(true)); SP_B16.with(|f| f.set(sp_rs_b16()));
-        // the last part's FFN scatter of the previous layer, still in flight (with its residual and mixes)
-        // the FFN scatters of the previous layer still in flight (with their residuals and mixes): the last part's always
-        // (it finishes just before that part's front), every part's with DS41_SP_DEFER (default on: part b's finishes at
-        // its own front, so the later parts' scatters run under the earlier fronts; the same calls on the same rows)
-        let defer = sp_defer();
-        let interleave = sp_sched();
-        let front_pipe = defer && interleave && sp_front_pipe() && np >= 2;
         let mut def_rs: Option<(DeferredRs, Vec<Option<(Tensor, Tensor, Tensor, Tensor)>>)> = None;
         let mut pending: Vec<Option<(SpPending, Tensor, Tensor, Tensor, Tensor)>> = (0..np).map(|_| None).collect();
         let start_def = |b: usize, parts: &[(i64, i64, i64, i64, i64)],
@@ -4522,16 +4936,35 @@ impl Model {
                 }
             }
         };
+        let mut hashes_owned: Option<Vec<Vec<i64>>> = None;
         for layer in self.layers.iter().filter(|l| l.id < enc) {
             let li = layer.id;
+            let active_hashes: &[Vec<i64>] = hashes_owned.as_deref().unwrap_or(hashes);
             // the engram rows of this rank's positions of every part (sp_plan; the prefetches asked for exactly these)
             let erows = match (&layer.engram, &self.hash) {
                 (Some(_), Some(hsh)) => {
                     let k = hsh.layer_ids.iter().position(|&x| x == li).unwrap();
-                    let rows = Self::sp_local_rows(parts, &hashes[k], hsh.cols());
+                    let rows = Self::sp_local_rows(parts, &active_hashes[k], hsh.cols());
                     Some(self.engram_rows_q(li, &rows, nloc))
                 }
                 _ => None,
+            };
+            // Coalesce 2 adjacent parts' engram.wkv projections (M=2732, cutting 81 MB weight reads 4x -> 2x)
+            // and launch BEFORE pending[b].finish_out() so reduce-scatter on S263 overlaps cleanly!
+            let kv_pair_cache: std::cell::RefCell<Option<(usize, Tensor)>> = std::cell::RefCell::new(None);
+            let take_engram_kv = |b: usize, e: &Engram, er: &ERows| -> Tensor {
+                if let Some((cb, kv)) = kv_pair_cache.borrow_mut().take() {
+                    if cb == b { return kv; }
+                }
+                let nr = parts[b].4;
+                if slices == 1 && (b & 1) == 0 && b + 1 < np && er0[b] + nr == er0[b + 1] {
+                    let nr1 = parts[b + 1].4;
+                    let kv2 = prof("engram", || self.sp_engram_kv_raw(e, er, er0[b], nr + nr1));
+                    *kv_pair_cache.borrow_mut() = Some((b + 1, kv2.narrow(0, nr, nr1)));
+                    kv2.narrow(0, 0, nr)
+                } else {
+                    prof("engram", || self.sp_engram_kv_raw(e, er, er0[b], nr))
+                }
             };
             let early_kv = if slices > 1 {
                 layer.engram.as_ref().zip(erows.as_ref()).map(|(e, er)| {
@@ -4547,6 +4980,9 @@ impl Model {
                              -> (SpPending, Tensor, Tensor, Tensor, Tensor) {
                 let (a, n, l, lo, nr) = parts[b];
                 let has_engram = layer.engram.is_some() && erows.is_some();
+                let kv_nr_opt = if has_engram && !(slices > 1 && b == 0) {
+                    layer.engram.as_ref().zip(erows.as_ref()).map(|(e, er)| take_engram_kv(b, e, er))
+                } else { None };
                 let mut h_pre_opt: Option<Tensor> = None;
                 let mut mix_opt = None;
                 if let Some((p, res, f_pre, f_post, f_comb)) = pending[b].take() {
@@ -4561,18 +4997,26 @@ impl Model {
                     }
                     pms[b] = f_pre;
                 }
-                if let (Some(e), Some(er)) = (&layer.engram, &erows) {
-                    let kv = match &early_kv {
-                        Some(kv) if b == 0 => kv.shallow_clone(),
-                        _ => prof("engram", || self.sp_engram_kv(e, er, er0[b], nr, l)),
-                    };
-                    let g = prof("engram", || super::kern::engram_gate(&hs[b], &kv, &e.qk, c.norm_eps));
-                    hs[b] = match &img[b] { Some(m) => hs[b].where_self(&m.view([-1, 1, 1]), &g), None => g };
+                {
+                    if let (Some(e), Some(er)) = (&layer.engram, &erows) {
+                        let kv = match (&early_kv, &kv_nr_opt) {
+                            (Some(kv), _) if b == 0 => kv.shallow_clone(),
+                            (_, Some(kv_nr)) if nr == l => kv_nr.shallow_clone(),
+                            (_, Some(kv_nr)) => {
+                                let out = Tensor::zeros([l, kv_nr.size()[1]], (Kind::BFloat16, self.dev));
+                                let _ = out.narrow(0, 0, nr).copy_(kv_nr);
+                                out
+                            }
+                            _ => prof("engram", || self.sp_engram_kv(e, er, er0[b], nr, l)),
+                        };
+                        let g = prof("engram", || super::kern::engram_gate(&hs[b], &kv, &e.qk, c.norm_eps));
+                        hs[b] = match &img[b] { Some(m) => hs[b].where_self(&m.view([-1, 1, 1]), &g), None => g };
+                    }
                 }
-                let residual = hs[b].shallow_clone();
-                let (a_pre, a_post, a_comb) = mix_opt.unwrap_or_else(|| prof("hc", || super::kern::hc_mix_as(&hs[b], mix_rows(b), &layer.hc.attn_fn, &layer.hc.attn_scale, &layer.hc.attn_base, c.norm_eps, c.hc_eps, c.hc_iters)).expect("hc_mix_as"));
+                let residual = std::mem::replace(&mut hs[b], Tensor::new());
+                let (a_pre, a_post, a_comb) = mix_opt.unwrap_or_else(|| prof("hc", || super::kern::hc_mix_as(&residual, mix_rows(b), &layer.hc.attn_fn, &layer.hc.attn_scale, &layer.hc.attn_base, c.norm_eps, c.hc_eps, c.hc_iters)).expect("hc_mix_as"));
                 let x = if !self.attn_needs_x(li) && layer.attn.qakv.fp4.is_none() && l > 64 && gemv_on() && moe_mx_on() && !mx_gemv_ok(l, c.dim, layer.attn.qakv.n()) {
-                    let hp = prof("hc", || match h_pre_opt { Some(hp) => hp, None => Self::hc_pre(&hs[b], &pms[b]) });
+                    let hp = prof("hc", || match h_pre_opt { Some(hp) => hp, None => Self::hc_pre(&residual, &pms[b]) });
                     if let Some((_, xq, xs)) = prof("hc", || self.sp_z_q8_ex(&layer.attn_norm, &hp, nr, a + lo, false)) {
                         prof("attn.qkv", || layer.attn.qakv.mm_bf16_q(&xq, &xs).expect("qakv mm_bf16_q"))
                     } else {
@@ -4581,7 +5025,7 @@ impl Model {
                     }
                 } else {
                     let z = prof("hc", || {
-                        let hp = match h_pre_opt { Some(hp) => hp, None => Self::hc_pre(&hs[b], &pms[b]) };
+                        let hp = match h_pre_opt { Some(hp) => hp, None => Self::hc_pre(&residual, &pms[b]) };
                         self.sp_z(&layer.attn_norm, &hp, nr, a + lo)
                     });
                     if self.attn_needs_x(li) { z } else { prof("attn.qkv", || layer.attn.qakv.mm(&z)) }
@@ -4598,7 +5042,7 @@ impl Model {
             let x2buf = Tensor::empty([if fp8 { 0 } else { x2rows }, c.dim], (Kind::BFloat16, self.dev));
             let mut ctx = Vec::new();
             // the FP8 gather (ffn_ag_fp8_ok): the act_quant operands of the rows and their routing instead of BF16 rows
-            let mut q8 = if fp8 { Some(FfnQ8::new(self, &layer.moe, x2rows)) } else { None };
+            let mut q8 = if fp8 { Some(FfnQ8::new(self, &layer.moe, x2rows, parts)) } else { None };
             enum AttnPend {
                 Rs(SpPending),
                 WoaExch { pq: SpPending, ps: SpPending, y_self: Tensor },
@@ -4672,6 +5116,9 @@ impl Model {
                                      -> (SpPending, Option<SpPending>, Tensor, Option<Tensor>, Tensor, Tensor, Tensor, Tensor) {
                     let (a, n, l, lo, nr) = parts[b];
                     let has_engram = layer.engram.is_some() && erows.is_some();
+                    let kv_nr_opt = if has_engram {
+                        layer.engram.as_ref().zip(erows.as_ref()).map(|(e, er)| take_engram_kv(b, e, er))
+                    } else { None };
                     let mut h_pre_opt: Option<Tensor> = None;
                     let mut mix_opt = None;
                     if let Some((p, res, f_pre, f_post, f_comb)) = pending[b].take() {
@@ -4686,27 +5133,29 @@ impl Model {
                         }
                         pms[b] = f_pre;
                     }
-                    if let (Some(e), Some(er)) = (&layer.engram, &erows) {
-                        let kv = prof("engram", || self.sp_engram_kv(e, er, er0[b], nr, l));
-                        let g = prof("engram", || super::kern::engram_gate(&hs[b], &kv, &e.qk, c.norm_eps));
-                        hs[b] = match &img[b] { Some(m) => hs[b].where_self(&m.view([-1, 1, 1]), &g), None => g };
-                    }
-                    let residual = hs[b].shallow_clone();
-                    let (a_pre, a_post, a_comb) = mix_opt.unwrap_or_else(|| prof("hc", || super::kern::hc_mix_as(&hs[b], mix_rows(b), &layer.hc.attn_fn, &layer.hc.attn_scale, &layer.hc.attn_base, c.norm_eps, c.hc_eps, c.hc_iters)).expect("hc_mix_as"));
-                    let hp = prof("hc", || match h_pre_opt { Some(hp) => hp, None => Self::hc_pre(&hs[b], &pms[b]) });
-                    let (qakv_loc, z_opt) = if !need_comp && !need_idx && a_mod.qakv.fp4.is_none() && !mx_gemv_ok(l, c.dim, a_mod.qakv.n()) {
-                        if let Some((_, xq, xs)) = prof("hc", || self.sp_z_q8_ex(&layer.attn_norm, &hp, nr, a + lo, false)) {
-                            (prof("attn.qkv", || a_mod.qakv.mm_bf16_q(&xq, &xs).expect("toa qakv mm_bf16_q")), None)
-                        } else {
-                            let z = prof("hc", || self.sp_z(&layer.attn_norm, &hp, nr, a + lo));
-                            (prof("attn.qkv", || a_mod.qakv.mm(&z)), None)
+                    {
+                        if let (Some(e), Some(kv_nr)) = (&layer.engram, &kv_nr_opt) {
+                            let kv = if nr == l {
+                                kv_nr.shallow_clone()
+                            } else {
+                                let out = Tensor::zeros([l, kv_nr.size()[1]], (Kind::BFloat16, self.dev));
+                                let _ = out.narrow(0, 0, nr).copy_(kv_nr);
+                                out
+                            };
+                            let g = prof("engram", || super::kern::engram_gate(&hs[b], &kv, &e.qk, c.norm_eps));
+                            hs[b] = match &img[b] { Some(m) => hs[b].where_self(&m.view([-1, 1, 1]), &g), None => g };
                         }
-                    } else if a_mod.qakv.fp4.is_none() && !mx_gemv_ok(l, c.dim, a_mod.qakv.n()) {
-                        if let Some((Some(z), xq, xs)) = prof("hc", || self.sp_z_q8_ex(&layer.attn_norm, &hp, nr, a + lo, true)) {
-                            (prof("attn.qkv", || a_mod.qakv.mm_bf16_q(&xq, &xs).expect("toa qakv mm_bf16_q")), Some(z))
+                    }
+                    let residual = std::mem::replace(&mut hs[b], Tensor::new());
+                    let (a_pre, a_post, a_comb) = mix_opt.unwrap_or_else(|| prof("hc", || super::kern::hc_mix_as(&residual, mix_rows(b), &layer.hc.attn_fn, &layer.hc.attn_scale, &layer.hc.attn_base, c.norm_eps, c.hc_eps, c.hc_iters)).expect("hc_mix_as"));
+                    let hp = prof("hc", || match h_pre_opt { Some(hp) => hp, None => Self::hc_pre(&residual, &pms[b]) });
+                    let want_z = need_comp || need_idx;
+                    let (qakv_loc, z_opt) = if a_mod.qakv.fp4.is_none() && !mx_gemv_ok(l, c.dim, a_mod.qakv.n()) {
+                        if let Some((z, xq, xs)) = prof("hc", || self.sp_z_q8_ex(&layer.attn_norm, &hp, nr, a + lo, want_z)) {
+                            (prof("attn.qkv", || a_mod.qakv.mm_bf16_q(&xq, &xs).expect("toa qakv mm_bf16_q")), z)
                         } else {
                             let z = prof("hc", || self.sp_z(&layer.attn_norm, &hp, nr, a + lo));
-                            (prof("attn.qkv", || a_mod.qakv.mm(&z)), Some(z))
+                            (prof("attn.qkv", || a_mod.qakv.mm(&z)), want_z.then_some(z))
                         }
                     } else {
                         let z = prof("hc", || self.sp_z(&layer.attn_norm, &hp, nr, a + lo));
@@ -4747,31 +5196,49 @@ impl Model {
                 };
                 let mut fronts: Vec<Option<_>> = (0..np).map(|_| None).collect();
                 for b in 0..if front_pipe { 1 } else { np } {
+                    if let Some(ep) = emb_pend[b].take() {
+                        let x = ep.finish();
+                        hs[b] = if fast_rep { super::kern::repeat_hc4_b16(&x) } else { x.unsqueeze(1).repeat([1, c.hc, 1]) };
+                    }
                     fronts[b] = Some(run_front_toa(b, &mut hs, &mut pms, &mut pending));
                 }
-                if front_pipe { start_def(1, parts, &mut def_rs, &mut pending); }
+                if front_pipe {
+                    start_def(1, parts, &mut def_rs, &mut pending);
+                    // Layer 0: launch part 1's lazy embed RS right after `run_front_toa(0)` queued `pg_kv(0)` so it
+                    // overlaps `wq_b(0) + sparse_attn(0) + wo_a(0) + wo_b(0)` (~4.3 ms) with zero stall on `repeat_hc4(1)`.
+                    if li == 0 && np >= 2 {
+                        if let Some(ids_ref) = embed_ids_lazy {
+                            let (a1, n1, l1, _, _) = parts[1];
+                            let ep = super::kern::embed_slice_b16(&self.embed, &ids_ref.narrow(0, a1, n1), self.sp.v0, self.sp.v1 - self.sp.v0);
+                            emb_pend[1] = Some(SpPending::rs(ep, l1));
+                        }
+                    }
+                }
                 for b in 0..np {
                     let (_, n, l, lo, nr) = parts[b];
                     let pos_loc = poss[b].narrow(0, lo, nr);
                     let (pg_kv, pg_comp, qakv_loc, wp_loc, residual, a_pre, a_post, a_comb) = fronts[b].take().unwrap();
                     // Overlap 64-head wq_b (+ indexer q_idx) on local nr tokens while pg_kv / pg_comp fly over RDMA!
-                    let (qr_loc, q_loc) = prof("attn.qkv", || {
+                    let (qr_opt, q_loc) = prof("attn.qkv", || {
                         let q_slice = qakv_loc.narrow(0, 0, nr).narrow(1, 0, c.q_lora);
                         let qr = rmsn(&q_slice, &a_mod.q_norm, c.norm_eps);
                         let qp = toa.wq_b.mm(&qr);
                         let q = rot_mut(qp.view([nr, c.n_heads, c.head_dim]), &a_mod.rope, &pos_loc, c.rope_dim, false);
-                        (qr, q)
+                        (Some(qr), q)
                     });
                     drop(qakv_loc);
                     let q_idx_opt = if need_idx {
                         let ix = a_mod.idx.as_ref().unwrap();
-                        Some(prof("attn.indexer", || self.pack_index_q(rot_mut(ix.wq_b.mm(&qr_loc).view([nr, c.index_heads, c.index_dim]), &a_mod.rope, &pos_loc, c.rope_dim, false))))
+                        Some(prof("attn.indexer", || {
+                            let iqp = ix.wq_b.mm(qr_opt.as_ref().unwrap());
+                            self.pack_index_q(rot_mut(iqp.view([nr, c.index_heads, c.index_dim]), &a_mod.rope, &pos_loc, c.rope_dim, false))
+                        }))
                     } else { None };
                     let kv_all = pg_kv.finish();
                     if need_comp {
                         let comp_all = pg_comp.unwrap().finish();
                         shs[b].comp_in = Some(comp_all);
-                        prof("attn.compress", || self.compress(layer, &kv_all, seq, starts[b], &qr_loc, &mut shs[b]));
+                        prof("attn.compress", || self.compress(layer, &kv_all, seq, starts[b], qr_opt.as_ref().unwrap_or(&kv_all), &mut shs[b]));
                     }
                     let (ckv, ci) = if ratio > 0 {
                         let src = c.kv_source_of(li).expect("compressed layer without KV source");
@@ -4797,7 +5264,7 @@ impl Model {
                     } else {
                         (None, Tensor::empty([nr, 0], (Kind::Int64, self.dev)))
                     };
-                    drop((qr_loc, q_idx_opt, wp_loc));
+                    drop((qr_opt, q_idx_opt, wp_loc));
                     let w_all = c.n_heads * c.head_dim;
                     let oq = Tensor::empty([nr, w_all], (Kind::Uint8, self.dev));
                     let os = Tensor::empty([nr, w_all / 32], (Kind::Uint8, self.dev));
@@ -4814,7 +5281,20 @@ impl Model {
                     let y_loc = prof("attn.out", || toa.wo_b.mm_bf16_q(&woa_q, &woa_s).expect("toa wo_b mm_bf16_q"));
                     drop((woa_q, woa_s));
                     if front_pipe && b + 1 < np {
+                        if let Some(ep) = emb_pend[b + 1].take() {
+                            let x = ep.finish();
+                            hs[b + 1] = if fast_rep { super::kern::repeat_hc4_b16(&x) } else { x.unsqueeze(1).repeat([1, c.hc, 1]) };
+                        }
                         fronts[b + 1] = Some(run_front_toa(b + 1, &mut hs, &mut pms, &mut pending));
+                        // Layer 0: pipeline part `b + 2`'s embed RS right after `run_front_toa(b + 1)` queued `pg_kv(b + 1)`
+                        // (~5.1 ms of overlap under `ffn_in(b) + attn(b + 1)` before `b + 2` needs it).
+                        if li == 0 && b + 2 < np {
+                            if let Some(ids_ref) = embed_ids_lazy {
+                                let (a2, n2, l2, _, _) = parts[b + 2];
+                                let ep = super::kern::embed_slice_b16(&self.embed, &ids_ref.narrow(0, a2, n2), self.sp.v0, self.sp.v1 - self.sp.v0);
+                                emb_pend[b + 2] = Some(SpPending::rs(ep, l2));
+                            }
+                        }
                     }
                     if front_pipe && b + 2 < np { start_def(b + 2, parts, &mut def_rs, &mut pending); }
                     ffn_in(b, (AttnPend::Ready(y_loc), residual, a_pre, a_post, a_comb));
@@ -4888,7 +5368,8 @@ impl Model {
             def_rs = None;
             // On non-last prefill chunks, layer enc-1 is followed by layer 0 of the next chunk (not decoder layer enc).
             let next_layer = if layer.id + 1 == enc && !last { 0 } else { layer.id + 1 };
-            let drs: DeferredRs = if let Some(q) = q8 { q.moe_rs_deferred(self, &layer.moe, parts, t, next_layer) } else {
+            let defer_split = if front_pipe && np >= 2 { slices.max(np / 2) } else { 0 };
+            let (drs, def_shared): (DeferredRs, Option<DeferredShared>) = if let Some(q) = q8 { q.moe_rs_deferred(self, &layer.moe, parts, t, next_layer, defer_split) } else {
                 // a MoE group's gathers finished just before its router (the next group's still in flight under it)
                 let mut x2s: Vec<Option<SpPending>> = x2s.into_iter().map(Some).collect();
                 let mut ready = |g: usize| {
@@ -4898,12 +5379,15 @@ impl Model {
                 let x2 = x2buf.narrow(0, 0, t);
                 let y2 = self.moe_groups(&layer.moe, &x2, groups, &mut ready, next_layer);
                 assert!(x2s.iter().all(|x| x.is_none()), "encoder_sp_parts: a gather outside the MoE groups");
-                DeferredRs::Plain { y: y2 }
+                (DeferredRs::Plain { y: y2 }, None)
             };
             if front_pipe {
                 let mut ctx_opt: Vec<Option<(Tensor, Tensor, Tensor, Tensor)>> = ctx.into_iter().map(Some).collect();
                 let (h2, f_pre, f_post, f_comb) = ctx_opt[0].take().unwrap();
                 pending[0] = Some((drs.start(parts[0]), h2, f_pre, f_post, f_comb));
+                if let Some(ds) = def_shared {
+                    ds.run(self, &layer.moe);
+                }
                 def_rs = Some((drs, ctx_opt));
                 if slices > 1 { start_def(1, parts, &mut def_rs, &mut pending); }
             } else {
@@ -4915,96 +5399,229 @@ impl Model {
                     pms[b] = f_pre;
                 }
             }
+            // Compute deferred n-gram hashes & kick off Layer-14 async gather while Layer 0's ~25 ms MoE GPU queue runs!
+            if li == 0 {
+                if let Some((hist_win, hstart, last_len)) = deferred_hash.take() {
+                    if let Some(hs) = &self.hash {
+                        let computed = hs.batch_hashes(&hist_win, hstart);
+                        let cols = hs.cols();
+                        for (idx_l, &l) in hs.layer_ids.iter().enumerate().skip(1) {
+                            if self.layers.iter().any(|x| x.id == l) {
+                                let rows = if l < enc {
+                                    Self::sp_local_rows(parts, &computed[idx_l], cols)
+                                } else {
+                                    let skip_toks = (t as usize).saturating_sub(last_len);
+                                    computed[idx_l][skip_toks * cols..].to_vec()
+                                };
+                                let hd = engram::rows_async(&self.tables, l, rows, hs.head_dim);
+                                ENGRAM_PENDING.with(|p| p.borrow_mut().insert(l, hd));
+                            }
+                        }
+                        hashes_owned = Some(computed);
+                    }
+                }
+            }
         }
-        let sparse_pipe = pf_pipe_opt() && sp_end_sparse();
+        // End-of-encoder drain: when `sp_end_sparse()` is active, compute `need[0..t]` upfront, stream each part's
+        // needed tail/checkpoint rows (<= 128 rows, ~5.2 MiB) into `buf` and drop `hn` immediately (never holding all
+        // `np` parts of `hs` or allocating `[t, hc, dim]`, reclaiming 0.8-1.7 GiB!), pre-launch `reduce-scatter` per
+        // `wave` wave BEFORE `zg_async` (eliminating ~75 ms S263 head-of-line blocking), and return `SparseEnd`
+        // so `ced_finish` overlaps `compress` on S7 with remaining `zg_async` / `pg_async` / `gat_pend` on S263!
+        let sparse_pipe = sp_end_sparse();
         if !sparse_pipe {
             for b in 0..np { start_def(b, parts, &mut def_rs, &mut pending); }
-        }
-        let mut pg_async = Vec::new();
-        let mut zg_async = Vec::new();
-        for b in 0..np {
-            if sparse_pipe {
-                start_def(b, parts, &mut def_rs, &mut pending);
-                if b + 1 < np { start_def(b + 1, parts, &mut def_rs, &mut pending); }
-                let n = parts[b].1;
-                let z = if let Some((p, res, pre, post, comb)) = pending[b].take() {
-                    pg_async.push(SpPending::ag(pre.shallow_clone(), n));
+            for b in 0..np {
+                if let Some((p, res, f_pre, f_post, f_comb)) = pending[b].take() {
                     let y = p.finish();
-                    let (hn, z) = prof("hc", || Self::hc_post_pre(&y, &res, &post, &comb, &pre));
-                    hs[b] = hn;
-                    z
-                } else {
-                    pg_async.push(SpPending::ag(pms[b].shallow_clone(), n));
-                    Self::hc_pre(&hs[b], &pms[b])
-                };
-                zg_async.push(SpPending::ag(z, n));
-                continue;
+                    hs[b] = prof("hc", || Self::hc_post(&y, &res, &f_post, &f_comb));
+                    pms[b] = f_pre;
+                }
             }
-            if let Some((p, res, f_pre, f_post, f_comb)) = pending[b].take() {
-                let y = p.finish();
-                hs[b] = prof("hc", || Self::hc_post(&y, &res, &f_post, &f_comb));
-                pms[b] = f_pre;
-            }
-        }
-        DEFER_AR.with(|d| d.set(false)); SP_B16.with(|f| f.set(false));
-        drop(def_rs);
-        self.sp_gather_counts(parts);
-        let pg: Vec<Tensor> = if sparse_pipe { Vec::new() } else { (0..np).map(|b| sp_ag(&pms[b], parts[b].1)).collect() };
-        if !sp_end_sparse() {
+            DEFER_AR.with(|d| d.set(false)); SP_B16.with(|f| f.set(false));
+            drop(def_rs);
+            self.sp_gather_counts(parts);
+            let pg: Vec<Tensor> = (0..np).map(|b| sp_ag(&pms[b], parts[b].1)).collect();
             let hg: Vec<Tensor> = (0..np).map(|b| sp_ag(&hs[b], parts[b].1)).collect();
             assert_eq!(unsafe { rs_comm_mode(0) }, 0, "rs_comm_mode");
             *h = Tensor::cat(&hg, 0);
             *pre_mix = Tensor::cat(&pg, 0);
             return None;
         }
-        // what ced_finish reads of the encoder output: the KV sources' input hc_pre(h) of every row (gathered: a quarter
-        // of h's bytes) and h itself only in the rows of the encoder tail and the checkpoint windows of each chunk (the
-        // MoE groups; gathered row by row: every rank's needed rows of every part in one call); the other rows of h are
-        // left unwritten (DS41_SP_GATHER_CANARY=1: NaN)
-        let zg: Vec<Tensor> = if sparse_pipe { Vec::new() } else { (0..np).map(|b| sp_ag(&prof("hc", || Self::hc_pre(&hs[b], &pms[b])), parts[b].1)).collect() };
         let w = c.window;
         let mut need = vec![false; t as usize];
-        for &(g0, gn) in groups {
+        for (gi, &(g0, gn)) in groups.iter().enumerate() {
             let b0 = parts.iter().position(|p| p.0 == g0).expect("a MoE group not at a part");
             let s0 = starts[micro(b0)];
-            for r in (g0 + gn - gn.min(w))..(g0 + gn) { need[r as usize] = true; }
+            let rem_after: i64 = groups[gi + 1..].iter().map(|g| g.1).sum();
+            let next_short = gi + 1 < groups.len() && groups[gi + 1].1 < w;
+            let ck_needs_tail = seq.ck_req.iter().any(|&p| p > s0 + gn && p < s0 + gn + w);
+            if gi + 1 == groups.len() || rem_after < w || next_short || ck_needs_tail {
+                for r in (g0 + gn - gn.min(w))..(g0 + gn) { need[r as usize] = true; }
+            }
             for &p in &seq.ck_req {
                 if p > s0 && p <= s0 + gn { let e = p - s0; for r in (g0 + (e - w).max(0))..(g0 + e) { need[r as usize] = true; } }
             }
         }
         let wd = self.sp.world as i64;
         let owned = |b: usize, r: i64| { let (a, n, l, _, _) = parts[b]; let lo = r * l; (a + lo, (n - lo).clamp(0, l)) };
-        let cnt = |b: usize, r: i64| { let (r0, nr) = owned(b, r); (r0..r0 + nr).filter(|&x| need[x as usize]).count() as i64 };
-        let k = (0..np).flat_map(|b| (0..wd).map(move |r| (b, r))).map(|(b, r)| cnt(b, r)).max().unwrap_or(0).max(1);
+        let rank_cnt = |r: i64| -> i64 {
+            (0..np).map(|b| { let (r0, nr) = owned(b, r); (r0..r0 + nr).filter(|&x| need[x as usize]).count() as i64 }).sum()
+        };
+        let k_rank = (0..wd).map(rank_cnt).max().unwrap_or(0).max(1);
         let me = self.sp.rank as i64;
-        // this rank's slots [b k, b k + its count): its needed rows of part b, in order
         let (hc, dim) = (c.hc, c.dim);
-        let buf = Tensor::zeros([np as i64 * k, hc, dim], (Kind::BFloat16, self.dev));
-        for b in 0..np {
-            let (r0, nr) = owned(b, me);
-            let rows: Vec<i64> = (r0..r0 + nr).filter(|&x| need[x as usize]).map(|x| x - r0).collect();
-            if rows.is_empty() { continue; }
-            let _ = buf.narrow(0, b as i64 * k, rows.len() as i64).copy_(&hs[b].index_select(0, &Tensor::from_slice(&rows).to_device(self.dev)));
-        }
-        let pg = if sparse_pipe { pg_async.into_iter().map(SpPending::finish).collect() } else { pg };
-        let zg = if sparse_pipe { zg_async.into_iter().map(SpPending::finish).collect() } else { zg };
-        let gat = sp_ag(&buf, wd * np as i64 * k);   // [w np k, hc, dim]: rank r's slots at r np k
-        assert_eq!(unsafe { rs_comm_mode(0) }, 0, "rs_comm_mode");
-        let mut full = if std::env::var("DS41_SP_GATHER_CANARY").is_ok_and(|v| v == "1") { Tensor::full([t, hc, dim], f64::NAN, (Kind::BFloat16, self.dev)) }
-                   else { Tensor::empty([t, hc, dim], (Kind::BFloat16, self.dev)) };
-        let (mut dst, mut from) = (Vec::new(), Vec::new());
+        let mut idx_of = vec![-1i32; t as usize];
         for r in 0..wd {
+            let mut roff = 0i64;
             for b in 0..np {
                 let (r0, nr) = owned(b, r);
-                for (i, x) in (r0..r0 + nr).filter(|&x| need[x as usize]).enumerate() { dst.push(x); from.push(r * np as i64 * k + b as i64 * k + i as i64); }
+                for x in (r0..r0 + nr).filter(|&x| need[x as usize]) {
+                    idx_of[x as usize] = (r * k_rank + roff) as i32;
+                    roff += 1;
+                }
             }
         }
-        if !dst.is_empty() {
-            let _ = full.index_copy_(0, &Tensor::from_slice(&dst).to_device(self.dev), &gat.index_select(0, &Tensor::from_slice(&from).to_device(self.dev)));
+        let buf = Tensor::zeros([k_rank, hc, dim], (Kind::BFloat16, self.dev));
+        let mut boff = 0i64;
+        let p_full = Tensor::empty([x2rows, c.hc], (Kind::Float, self.dev));
+        // SP-Local Decoder KV Compression (L0 0-ULP): when every decoder KV source has `ratio == 1` and packed FP4
+        // storage (`CKV_PACKED_BYTES=288`, `IKV_PACKED_BYTES=80`, both 16-byte aligned), run row-wise `rmsn + comp_proj
+        // + fp4_pack` locally on each rank's `nr` rows inside the `reduce-scatter` gaps and AllGather ONLY the 368 B/row
+        // packed KV directly into `seq.ckv`/`seq.ikv` instead of AllGathering 10,240 B/row `z` (27.8x less RDMA,
+        // 3x less compute, zero `z_groups` allocation).
+        let dec_kv_layers: Vec<&Layer> = self.layers.iter().filter(|l| l.id >= enc && c.is_kv_source(l.id)).collect();
+        let s0_enc = starts[0];
+        let local_dec_comp = !parity() && self.kv_packed() && slices == 1
+            && !dec_kv_layers.is_empty()
+            && s0_enc + x2rows <= seq.cap
+            && parts.iter().all(|p| p.4 > 8)
+            && dec_kv_layers.iter().all(|dl| {
+                c.compress[dl.id] == 1 && dl.attn.comp.is_some()
+                    && seq.ckv.get(&dl.id).is_some_and(|t| t.is_contiguous() && t.data_ptr() as usize % 16 == 0)
+                    && dl.attn.idx.as_ref().and_then(|ix| ix.wk.as_ref().zip(ix.k_norm.as_ref())).is_none_or(|_| {
+                        seq.ikv.get(&dl.id).is_some_and(|t| t.is_contiguous() && t.data_ptr() as usize % 16 == 0)
+                    })
+            });
+        // Allocate per-group `z_groups[gi]` (~80 MiB each instead of one 320 MiB slab at 32K) lazily when dense
+        // `zg_async` fallback is active, so they reuse `q8.q`'s free slab and are freed right after `compress`.
+        let part_group: Vec<usize> = parts.iter().map(|p| {
+            groups.iter().position(|&(g0, gn)| p.0 >= g0 && p.0 < g0 + gn).expect("part outside MoE groups")
+        }).collect();
+        let z_group_rows: Vec<i64> = groups.iter().enumerate().map(|(gi, &(g0, _))| {
+            parts.iter().enumerate().filter(|&(b, _)| part_group[b] == gi)
+                .map(|(_, p)| (p.0 - g0) + wd * p.2).max().unwrap()
+        }).collect();
+        let mut z_groups: Vec<Option<Tensor>> = (0..groups.len()).map(|_| None).collect();
+        let mut pre_deferred: Vec<(usize, i64, i64, Tensor)> = Vec::with_capacity(np);
+        let mut pg_async: Vec<Option<SpPending>> = (0..np).map(|_| None).collect();
+        let mut zg_async: Vec<Option<SpPending>> = (0..np).map(|_| None).collect();
+        let mut ckv_async: Vec<Vec<SpPending>> = (0..np).map(|_| Vec::new()).collect();
+        DEFER_AR.with(|d| d.set(false)); SP_B16.with(|f| f.set(false));
+        let step_w = 4usize.min(np).max(1);
+        let mut w0 = 0usize;
+        while w0 < np {
+            let w1 = (w0 + step_w).min(np);
+            // Pre-launch all RS in this wave back-to-back on S263 BEFORE any AG enters S263!
+            for b in w0..w1 {
+                start_def(b, parts, &mut def_rs, &mut pending);
+            }
+            for b in w0..w1 {
+                let (a, n, l, lo, nr) = parts[b];
+                let (hn, z, pre_for_ag) = if let Some((p, res, pre, post, comb)) = pending[b].take() {
+                    let y = p.finish();
+                    let (hn, z) = prof("hc", || Self::hc_post_pre(&y, &res, &post, &comb, &pre));
+                    (hn, z, pre)
+                } else {
+                    let hn = std::mem::replace(&mut hs[b], Tensor::new());
+                    let pre = std::mem::replace(&mut pms[b], Tensor::new());
+                    let z = Self::hc_pre(&hn, &pre);
+                    (hn, z, pre)
+                };
+                // Immediately copy ONLY this rank's needed rows (<= 128 total) from `hn` into `buf` and drop `hn`!
+                let (r0, nr_own) = owned(b, me);
+                let rows: Vec<i64> = (r0..r0 + nr_own).filter(|&x| need[x as usize]).map(|x| x - r0).collect();
+                if !rows.is_empty() {
+                    let cnt = rows.len() as i64;
+                    let contig = rows.last().unwrap() - rows[0] + 1 == cnt;
+                    let src = if contig {
+                        hn.narrow(0, rows[0], cnt)
+                    } else {
+                        hn.index_select(0, &Tensor::from_slice(&rows).to_device(self.dev))
+                    };
+                    let _ = buf.narrow(0, boff, cnt).copy_(&src);
+                    boff += cnt;
+                }
+                drop(hn);
+                if local_dec_comp {
+                    let pos_loc = poss[b].narrow(0, lo, nr);
+                    let z_nr = if nr == l { z } else { z.narrow(0, 0, nr) };
+                    for &dl in &dec_kv_layers {
+                        let a_mod = &dl.attn;
+                        let cm = a_mod.comp.as_ref().unwrap();
+                        let x = rmsn(&z_nr, &dl.attn_norm, c.norm_eps);
+                        let proj = prof("attn.compress", || self.comp_proj(dl, &x));
+                        drop(x);
+                        let latent = rmsn(&proj, &cm.norm, c.norm_eps);
+                        drop(proj);
+                        if let Some((wk, kn)) = a_mod.idx.as_ref().and_then(|ix| ix.wk.as_ref().zip(ix.k_norm.as_ref())) {
+                            let lk = if let Some(y) = super::kern::bf16_gemm_f32(&latent, wk) { bf16(y) } else { latent.matmul(&wk.tr()) };
+                            let k = rmsn(&lk, kn, c.norm_eps);
+                            let kr = rot_mut(k, &a_mod.rope, &pos_loc, c.rope_dim, false);
+                            let ik_nr = super::kern::fp4_pack(&kr, 32, false, super::kern::IKV_PACKED_BYTES);
+                            let ik_loc = if nr == l {
+                                ik_nr
+                            } else {
+                                let b0 = Tensor::zeros([l, super::kern::IKV_PACKED_BYTES], (Kind::Uint8, self.dev));
+                                let _ = b0.narrow(0, 0, nr).copy_(&ik_nr);
+                                b0
+                            };
+                            ckv_async[b].push(SpPending::ag_into(ik_loc, &seq.ikv[&dl.id].narrow(0, s0_enc + a, seq.cap - (s0_enc + a)), n));
+                        }
+                        let lr = rot_mut(latent, &a_mod.rope, &pos_loc, c.rope_dim, false);
+                        let ck_nr = super::kern::fp4_pack(&lr, 16, true, super::kern::CKV_PACKED_BYTES);
+                        let ck_loc = if nr == l {
+                            ck_nr
+                        } else {
+                            let b0 = Tensor::zeros([l, super::kern::CKV_PACKED_BYTES], (Kind::Uint8, self.dev));
+                            let _ = b0.narrow(0, 0, nr).copy_(&ck_nr);
+                            b0
+                        };
+                        ckv_async[b].push(SpPending::ag_into(ck_loc, &seq.ckv[&dl.id].narrow(0, s0_enc + a, seq.cap - (s0_enc + a)), n));
+                    }
+                    drop(z_nr);
+                } else {
+                    let gi = part_group[b];
+                    let g0 = groups[gi].0;
+                    let zg_buf = z_groups[gi].get_or_insert_with(|| Tensor::empty([z_group_rows[gi], c.dim], (Kind::BFloat16, self.dev)));
+                    zg_async[b] = Some(SpPending::ag_into(z, &zg_buf.narrow(0, a - g0, z_group_rows[gi] - (a - g0)), n));
+                }
+                pre_deferred.push((b, a, n, pre_for_ag));
+            }
+            w0 = w1;
         }
-        *h = full;
-        *pre_mix = Tensor::cat(&pg, 0);
-        Some(Tensor::cat(&zg, 0))
+        drop(def_rs);
+        self.sp_gather_counts(parts);
+        // Enqueue tiny `pg_async` + `gat_pend` AFTER all `zg_async`/`ckv_async` so Group 0 starts immediately on S263.
+        for (b, a, n, pre_for_ag) in pre_deferred {
+            pg_async[b] = Some(SpPending::ag_into(pre_for_ag, &p_full.narrow(0, a, x2rows - a), n));
+        }
+        let gat_pend = Some(SpPending::ag(buf, wd * k_rank));
+        let canary = std::env::var("DS41_SP_GATHER_CANARY").is_ok_and(|v| v == "1");
+        Some(SparseEnd {
+            z_groups,
+            groups: groups.to_vec(),
+            p_full,
+            parts: parts.to_vec(),
+            pg_async,
+            zg_async,
+            ckv_async,
+            local_comp_done: local_dec_comp,
+            gat_pend,
+            sparse_h: None,
+            idx_of,
+            canary,
+            comm_active: true,
+        })
     }
 
     /// DS41_FFN_AG_FP8 (default on; 0 off): the sequence-parallel encoder gathers the FFN input as the act_quant operands
@@ -6383,5 +7000,55 @@ mod pf_slice_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn sparse_h_slice_matches_dense_across_rank_boundaries_and_checkpoints() {
+        use super::SparseH;
+        use crate::rtorch::{Device, Kind, Tensor};
+        // Simulate a 2-group 16-row encoder output across 3 ranks (parts of size 4,4,4,4; l=2/rank)
+        // with checkpoints inside group 0 (row 6) and group 1 tail (rows 13..16), window w=3.
+        let t = 16i64;
+        let (hc, dim) = (4i64, 8i64);
+        let dense = Tensor::arange(t * hc * dim, (Kind::Float, Device::Cpu)).view([t, hc, dim]).to_kind(Kind::BFloat16);
+        let wd = 3i64;
+        let parts = [(0i64, 4i64, 2i64), (4, 4, 2), (8, 4, 2), (12, 4, 2)];
+        let mut need = vec![false; t as usize];
+        // Checkpoint at p=6 (rows 3..6, crosses part 0 rank1 -> part 1 rank0!) and tail rows 13..16 (crosses rank0->rank1)
+        for r in [3usize, 4, 5, 13, 14, 15] { need[r] = true; }
+        let owned = |b: usize, r: i64| { let (a, n, l) = parts[b]; let lo = r * l; (a + lo, (n - lo).clamp(0, l)) };
+        let k_rank = (0..wd).map(|r| (0..parts.len()).map(|b| { let (r0, nr) = owned(b, r); (r0..r0 + nr).filter(|&x| need[x as usize]).count() as i64 }).sum::<i64>()).max().unwrap().max(1);
+        let gat = Tensor::zeros([wd * k_rank, hc, dim], (Kind::BFloat16, Device::Cpu));
+        let mut idx_of = vec![-1i32; t as usize];
+        for r in 0..wd {
+            let mut roff = 0i64;
+            for b in 0..parts.len() {
+                let (r0, nr) = owned(b, r);
+                for x in (r0..r0 + nr).filter(|&x| need[x as usize]) {
+                    let dst_i = r * k_rank + roff;
+                    let _ = gat.narrow(0, dst_i, 1).copy_(&dense.narrow(0, x, 1));
+                    idx_of[x as usize] = dst_i as i32;
+                    roff += 1;
+                }
+            }
+        }
+        let sh = SparseH { gat, idx_of, canary: true };
+        // Non-contiguous across rank boundaries (group 0 off=0, rows 3..6)
+        let s0 = sh.slice_rows(0, 3, 3);
+        let ref0 = dense.narrow(0, 3, 3);
+        assert_eq!(Vec::<f32>::try_from(s0.to_kind(Kind::Float).view(-1)).unwrap(),
+                   Vec::<f32>::try_from(ref0.to_kind(Kind::Float).view(-1)).unwrap());
+        // Group 1 off=8, tail rows 5..8 -> logical 13..16
+        let s1 = sh.slice_rows(8, 5, 3);
+        let ref1 = dense.narrow(0, 13, 3);
+        assert_eq!(Vec::<f32>::try_from(s1.to_kind(Kind::Float).view(-1)).unwrap(),
+                   Vec::<f32>::try_from(ref1.to_kind(Kind::Float).view(-1)).unwrap());
+        // Contiguous fast-path inside a single rank (rows 14..16)
+        let s2 = sh.slice_rows(8, 6, 2);
+        let ref2 = dense.narrow(0, 14, 2);
+        assert_eq!(Vec::<f32>::try_from(s2.to_kind(Kind::Float).view(-1)).unwrap(),
+                   Vec::<f32>::try_from(ref2.to_kind(Kind::Float).view(-1)).unwrap());
+        // Empty slice
+        assert_eq!(sh.slice_rows(0, 0, 0).size(), vec![0, hc, dim]);
     }
 }

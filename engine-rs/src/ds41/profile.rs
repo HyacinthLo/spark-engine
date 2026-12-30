@@ -56,7 +56,7 @@ pub const TP3_SERVE_DEFAULTS: &[(&str, &str)] = &[
     ("DS41_CHAIN2_MAX_BATCH", "4"),
     ("DS41_ENGRAM_EARLY", "1"),
     ("DS41_CED_SUB", "8192"),
-    ("DS41_CED_GROUP", "2"),
+    ("DS41_CED_GROUP", "4"),
     ("DS41_VISION_RANK", "2"),
 ];
 
@@ -187,6 +187,8 @@ mod tests {
         assert_eq!(tp3.get("DS41_SERVE_STORES"), Some(&"8"));
         assert_eq!(tp2.get("DS41_VISION_RANK"), Some(&"1"));
         assert_eq!(tp3.get("DS41_VISION_RANK"), Some(&"2"));
+        assert_eq!(tp3.get("DS41_CED_SUB"), Some(&"8192"));
+        assert_eq!(tp3.get("DS41_CED_GROUP"), Some(&"4"));
         assert_eq!(tp2.get("DS41_PF_TOA"), Some(&"1"));
         assert_eq!(tp3.get("DS41_SPEC_PHYS"), Some(&"depth:25.0,3.6,2.75,3.65,3.15,0.78,2.8"));
         assert_eq!(tp2.get("DS41_SPEC_PHYS"), Some(&"33.86,5.84,58.28,2.00,3.5"));

@@ -1259,14 +1259,18 @@ pub fn serve(ckpt: &Path, socket: &Path, hash: &Path) {
     // the same bits as 4096-token chunks (10-25: cold ~29.6k-token prompts 7345 -> ~7120 ms; 8192 one-piece chunks were
     // slower: 1285 vs 1159 tok/s at 8k, before the sub-chunks)
     let chunk = env_i64("DS41_PREFILL_CHUNK", 8192) as usize;
-    // DS41_PREFILL_CHUNK_IDLE (default 16384 unless DS41_PREFILL_CHUNK is explicitly set to a non-default value):
-    // when no sequence is decoding, prefill runs 4 x 4096 grouped sub-chunks (one routed-expert pass / 16K);
-    // when decodes are active, prefill stays at `chunk` (8192) to keep decode ITL low.
+    // DS41_PREFILL_CHUNK_IDLE (default: max(16384, ced_sub * ced_group) unless DS41_PREFILL_CHUNK is explicitly set
+    // to a non-default value): when no sequence is decoding, prefill runs one full grouped encoder pass
+    // (TP2: 4 x 4096 = 16K; TP3: 4 x 8192 = 32K); when decodes are active, prefill stays at `chunk` (8192) for low ITL.
     let chunk_idle = match std::env::var("DS41_PREFILL_CHUNK_IDLE").ok().and_then(|v| v.parse::<i64>().ok()) {
         Some(v) => v.max(chunk as i64) as usize,
         None => {
             let custom_chunk = std::env::var("DS41_PREFILL_CHUNK").is_ok() && chunk != 8192;
-            if custom_chunk { chunk } else { 16384.max(chunk) }
+            if custom_chunk {
+                chunk
+            } else {
+                super::model::ced_sub().saturating_mul(super::model::ced_group()).max(16384).max(chunk)
+            }
         }
     };
     let kv_admit_extra = env_i64("DS41_KV_ADMIT_EXTRA", 2048).max(0);
@@ -1274,9 +1278,14 @@ pub fn serve(ckpt: &Path, socket: &Path, hash: &Path) {
     let admit_aging_ms = env_i64("DS41_ADMIT_AGING_MS", 2000).max(0) as f64;
     let restore_tick_ms = env_i64("DS41_RESTORE_TICK_MS", 5).max(1) as u64;
     let eos: Vec<i64> = std::env::var("DS41_EOS").unwrap_or_else(|_| "1".into()).split(',').map(|v| v.parse().unwrap()).collect();
-    // warm-up stores: their own small KV (the pool is sized after the warm-up)
+    // warm-up stores: only store 0 runs the full `chunk_idle` warm-up; stores 1..n_stores only run <= 128-token
+    // decode/verify graph warm-ups before being replaced by `new_seq_fixed()` (saves ~110-220 MiB warm-up peak).
     let warm_cap = (chunk_idle as i64 + 1024 + granule - 1) / granule * granule;
-    let mut stores: Vec<Store> = (0..n_stores).map(|_| Store { seq: m.new_seq(warm_cap), lease: None, history: vec![], lookup_idx: super::lookup::HistoryIndex::default(), busy: false, used: 0, segs: vec![] }).collect();
+    let warm_cap_small = (1024 + granule - 1) / granule * granule;
+    let mut stores: Vec<Store> = (0..n_stores).map(|i| {
+        let cap = if i == 0 { warm_cap } else { warm_cap_small };
+        Store { seq: m.new_seq(cap), lease: None, history: vec![], lookup_idx: super::lookup::HistoryIndex::default(), busy: false, used: 0, segs: vec![] }
+    }).collect();
     let mut ctrl = Ctrl::open(tp.rank, tp.world);
     let mut pc = if pcache::requested() { pc_open(tp.rank, tp.world, &mut ctrl, ckpt, hash) } else { None };
     let pc_min = pcache::min_tokens();
@@ -2247,10 +2256,11 @@ pub fn serve(ckpt: &Path, socket: &Path, hash: &Path) {
             // the chunk starting at prompt position d (the next one's too: its engram prefetch must ask for exactly its
             // rows, else layer 1 gathers them synchronously, a cold NVMe read for new text, +0.2-0.3 s at 32k)
             let cur_chunk = if decoding { chunk } else { chunk_idle };
+            let ced_sub = super::model::ced_sub();
             let chunk_at = |d: usize| {
-                let mut n = cur_chunk.min(a.prompt.len() - d);
-                for cut in [a.fork_at, save_at] { if d < cut && d + n > cut { n = cut - d; } }
-                n
+                let mut limit = a.prompt.len();
+                for cut in [a.fork_at, save_at] { if d < cut && cut < limit { limit = cut; } }
+                balanced_prefill_chunk(limit.saturating_sub(d), cur_chunk, ced_sub)
             };
             let n = chunk_at(a.done_prompt);
             // checkpoints every DS41_PCACHE_EVERY (512) prompt tokens, captured inside the chunk (no cut: the chunk keeps its
@@ -2326,17 +2336,20 @@ pub fn serve(ckpt: &Path, socket: &Path, hash: &Path) {
                 ctrl.send(&json!({"op": "save", "store": a.store}));
                 pc_save(&m, &mut pc, &mut stores, a.store);
             }
-            if a.done_prompt == a.prompt.len() {
+            let is_last = a.done_prompt == a.prompt.len();
+            if is_last {
                 let pos = stores[a.store].seq.pos;
                 a.out.push(sample(&lg, a.temp, a.seed, pos));
                 a.t_first = Some(Instant::now());
             }
-            crate::rtorch::Cuda::synchronize(0);
+            if is_last || decoding || std::env::var("DS41_PREFILL_STATS").is_ok_and(|v| v == "1") {
+                crate::rtorch::Cuda::synchronize(0);
+            }
             a.prefill_ms += t.elapsed().as_secs_f64() * 1e3;
             (last_pf_ms, dec_since_pf_ms) = (t.elapsed().as_secs_f64() * 1e3, 0.0);
             if std::env::var("DS41_PREFILL_STATS").is_ok_and(|v| v == "1") {
                 let (ar, af) = super::mem::alloc_stats();
-                eprintln!("[ds41-serve] prefill chunk of {n} rows (last {}): {:.1} ms (allocator retries {ar}, cudaFree {af})", a.done_prompt == a.prompt.len(), t.elapsed().as_secs_f64() * 1e3);
+                eprintln!("[ds41-serve] prefill chunk of {n} rows (last {is_last}): {:.1} ms (allocator retries {ar}, cudaFree {af})", t.elapsed().as_secs_f64() * 1e3);
             }
         }
         // ---- one decode step of every decoding sequence, batched (ascending store index on every rank)
@@ -2554,6 +2567,25 @@ pub fn serve(ckpt: &Path, socket: &Path, hash: &Path) {
     }
 }
 
+/// Avoid splitting a remaining prompt span into `cur_chunk + tiny_tail` where `tiny_tail <= sub` would fall back
+/// to an ungrouped single-piece encoder call (e.g. `32K -> 24K + 8K`): when `cur_chunk > 2 * sub` and `rem` lies
+/// in `(cur_chunk, cur_chunk + sub]`, split into two grouped chunks (`32K -> 16K + 16K`, `40K -> 24K + 16K`).
+/// Pure function of `(rem, cur_chunk, sub)` so `engram_prefetch` predicts the exact next chunk.
+fn balanced_prefill_chunk(rem: usize, cur_chunk: usize, sub: usize) -> usize {
+    if rem <= cur_chunk {
+        return rem;
+    }
+    if sub > 0 && cur_chunk > 2 * sub && rem <= cur_chunk + sub {
+        let first = rem.div_ceil(2).div_ceil(sub) * sub;
+        let first = first.clamp(2 * sub, cur_chunk);
+        let second = rem - first;
+        if second > sub + 128 {
+            return first;
+        }
+    }
+    cur_chunk
+}
+
 #[cfg(test)]
 mod admission_tests {
     use super::*;
@@ -2733,5 +2765,33 @@ mod admission_tests {
         let needs = [50, 100];
         let p = pick_admission(&waits, &needs, 2000.0, |_| vec![0], fit_caps(&[1000])).unwrap();
         assert_eq!(p, AdmissionPlan { queue_idx: 0, store: 0, need: 50, evictions: vec![] });
+    }
+
+    #[test]
+    fn balanced_prefill_chunk_avoids_ungrouped_8k_tail() {
+        let chunks_of = |total: usize, cur: usize, sub: usize| -> Vec<usize> {
+            let mut out = Vec::new();
+            let mut d = 0;
+            while d < total {
+                let n = balanced_prefill_chunk(total - d, cur, sub);
+                assert!(n > 0 && n <= cur);
+                out.push(n);
+                d += n;
+            }
+            out
+        };
+        // 8K and 16K idle chunks are completely unchanged.
+        assert_eq!(chunks_of(32768, 16384, 8192), vec![16384, 16384]);
+        assert_eq!(chunks_of(24576, 16384, 8192), vec![16384, 8192]);
+        // 24K idle chunk: 32K splits as 16K+16K instead of 24K+8K; 152K avoids trailing 8K.
+        assert_eq!(chunks_of(32768, 24576, 8192), vec![16384, 16384]);
+        assert_eq!(chunks_of(32767, 24576, 8192), vec![16384, 16383]);
+        assert_eq!(chunks_of(65536, 24576, 8192), vec![24576, 24576, 16384]);
+        assert_eq!(chunks_of(155648, 24576, 8192), vec![24576, 24576, 24576, 24576, 24576, 16384, 16384]);
+        // 32K idle chunk: 32K stays 1x32K, 40K splits as 24K+16K, 152K stays 4x32K+24K.
+        assert_eq!(chunks_of(32768, 32768, 8192), vec![32768]);
+        assert_eq!(chunks_of(40960, 32768, 8192), vec![24576, 16384]);
+        assert_eq!(chunks_of(65536, 32768, 8192), vec![32768, 32768]);
+        assert_eq!(chunks_of(155648, 32768, 8192), vec![32768, 32768, 32768, 32768, 24576]);
     }
 }
