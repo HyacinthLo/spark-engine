@@ -4755,11 +4755,13 @@ impl Model {
                     let pos_loc = poss[b].narrow(0, lo, nr);
                     let (pg_kv, pg_comp, qakv_loc, wp_loc, residual, a_pre, a_post, a_comb) = fronts[b].take().unwrap();
                     // Overlap 64-head wq_b (+ indexer q_idx) on local nr tokens while pg_kv / pg_comp fly over RDMA!
+                    let fuse_rot_q = nr > 16 && c.window % 16 == 0 && c.rope_dim == 64;
                     let (qr_loc, q_loc) = prof("attn.qkv", || {
                         let q_slice = qakv_loc.narrow(0, 0, nr).narrow(1, 0, c.q_lora);
                         let qr = rmsn(&q_slice, &a_mod.q_norm, c.norm_eps);
                         let qp = toa.wq_b.mm(&qr);
-                        let q = rot_mut(qp.view([nr, c.n_heads, c.head_dim]), &a_mod.rope, &pos_loc, c.rope_dim, false);
+                        let qv = qp.view([nr, c.n_heads, c.head_dim]);
+                        let q = if fuse_rot_q { qv } else { rot_mut(qv, &a_mod.rope, &pos_loc, c.rope_dim, false) };
                         (qr, q)
                     });
                     drop(qakv_loc);
@@ -4802,7 +4804,11 @@ impl Model {
                     let oq = Tensor::empty([nr, w_all], (Kind::Uint8, self.dev));
                     let os = Tensor::empty([nr, w_all / 32], (Kind::Uint8, self.dev));
                     let ok = prof("attn.sparse", || {
-                        super::kern::sparse_attn_into_raq_q8(&q_loc, [Some(&seq.win[li]), Some(&kv_all), ckv.as_ref()], Some((c.window, starts[b], &pos_loc)), shs[b].win_lo, &ci, &toa.sink, scale, &oq, &os, &pos_loc, a_mod.rope.freqs())
+                        let ok0 = super::kern::sparse_attn_into_raq_q8_rot(&q_loc, [Some(&seq.win[li]), Some(&kv_all), ckv.as_ref()], Some((c.window, starts[b], &pos_loc)), shs[b].win_lo, &ci, &toa.sink, scale, &oq, &os, &pos_loc, a_mod.rope.freqs(), fuse_rot_q);
+                        if ok0 || !fuse_rot_q { ok0 } else {
+                            let q_rot = rot_mut(q_loc.shallow_clone(), &a_mod.rope, &pos_loc, c.rope_dim, false);
+                            super::kern::sparse_attn_into_raq_q8(&q_rot, [Some(&seq.win[li]), Some(&kv_all), ckv.as_ref()], Some((c.window, starts[b], &pos_loc)), shs[b].win_lo, &ci, &toa.sink, scale, &oq, &os, &pos_loc, a_mod.rope.freqs())
+                        }
                     });
                     assert!(ok, "TOA sparse_attn_into_raq_q8 failed (H={}, nr={nr})", c.n_heads);
                     self.attn_commit(layer, seq, &kv_all, &poss[b], starts[b]);

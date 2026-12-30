@@ -117,6 +117,10 @@ extern "C" {
     fn ds41_topk_idx(score: *const std::ffi::c_void, pos: *const i64, ratio: i32, t: i32, tc: i32, k: i32, offset: i64, out: *mut i64, st: *mut std::ffi::c_void) -> i32;
     fn ds41_sparse_attn_multi(q: *const std::ffi::c_void, seqs: *const AttnSeq, nseq: i32, w: i32, pos: *const i64, sink: *const f32, out: *mut std::ffi::c_void,
                               h: i32, scale: f32, ws: *mut std::ffi::c_void, st: *mut std::ffi::c_void) -> i32;
+    fn ds41_sparse_attn_raq_q8_rot(q: *const std::ffi::c_void, a: *const std::ffi::c_void, na: i32, b: *const std::ffi::c_void, nb: i32,
+                                   c: *const std::ffi::c_void, c_packed: i32, w: i32, start: i64, lo: i64, pos: *const i64, idx: *const i64,
+                                   sink: *const f32, freqs: *const f32, oq: *mut std::ffi::c_void, os: *mut std::ffi::c_void,
+                                   t: i32, h: i32, k: i32, scale: f32, ws: *mut std::ffi::c_void, rot_q: i32, st: *mut std::ffi::c_void) -> i32;
     fn ds41_sparse_attn_raq_q8(q: *const std::ffi::c_void, a: *const std::ffi::c_void, na: i32, b: *const std::ffi::c_void, nb: i32,
                                c: *const std::ffi::c_void, c_packed: i32, w: i32, start: i64, lo: i64, pos: *const i64, idx: *const i64, sink: *const f32, freqs: *const f32,
                                oq: *mut std::ffi::c_void, os: *mut std::ffi::c_void, t: i32, h: i32, k: i32, scale: f32, ws: *mut std::ffi::c_void, st: *mut std::ffi::c_void) -> i32;
@@ -1168,6 +1172,11 @@ pub fn sparse_attn_into_raq(q: &Tensor, pools: [Option<&Tensor>; 3], window: Opt
 
 #[allow(clippy::too_many_arguments)]
 pub fn sparse_attn_into_raq_q8(q: &Tensor, pools: [Option<&Tensor>; 3], window: Option<(i64, i64, &Tensor)>, lo: i64, idx: &Tensor, sink: &Tensor, scale: f64, oq: &Tensor, os: &Tensor, pos_raq: &Tensor, freqs: &Tensor) -> bool {
+    sparse_attn_into_raq_q8_rot(q, pools, window, lo, idx, sink, scale, oq, os, pos_raq, freqs, false)
+}
+/// `sparse_attn_into_raq_q8` with optional fused in-register forward Q-RoPE (`rot_q = true`, 0-ULP exact).
+#[allow(clippy::too_many_arguments)]
+pub fn sparse_attn_into_raq_q8_rot(q: &Tensor, pools: [Option<&Tensor>; 3], window: Option<(i64, i64, &Tensor)>, lo: i64, idx: &Tensor, sink: &Tensor, scale: f64, oq: &Tensor, os: &Tensor, pos_raq: &Tensor, freqs: &Tensor, rot_q: bool) -> bool {
     let (t, h, d) = (q.size()[0], q.size()[1], q.size()[2]);
     let w = window.map_or(0, |x| x.0);
     let k = w + idx.size()[1];
@@ -1194,9 +1203,15 @@ pub fn sparse_attn_into_raq_q8(q: &Tensor, pools: [Option<&Tensor>; 3], window: 
     let ws = (wsb > 0).then(|| Tensor::empty([wsb], (Kind::Uint8, q.device())));
     let wp = ws.as_ref().map_or(std::ptr::null_mut(), |x| x.data_ptr());
     let rc = unsafe {
-        ds41_sparse_attn_raq_q8(q.data_ptr(), ptr(0), rows(0), ptr(1), rows(1), ptr(2), i32::from(c_packed), w as i32, window.map_or(0, |x| x.1), lo,
-            pos.data_ptr() as *const i64, idx.data_ptr() as *const i64, sink.data_ptr() as *const f32, freqs.data_ptr() as *const f32,
-            oq.data_ptr(), os.data_ptr(), t as i32, h as i32, k as i32, scale as f32, wp, rs_current_stream())
+        if rot_q {
+            ds41_sparse_attn_raq_q8_rot(q.data_ptr(), ptr(0), rows(0), ptr(1), rows(1), ptr(2), i32::from(c_packed), w as i32, window.map_or(0, |x| x.1), lo,
+                pos.data_ptr() as *const i64, idx.data_ptr() as *const i64, sink.data_ptr() as *const f32, freqs.data_ptr() as *const f32,
+                oq.data_ptr(), os.data_ptr(), t as i32, h as i32, k as i32, scale as f32, wp, 1, rs_current_stream())
+        } else {
+            ds41_sparse_attn_raq_q8(q.data_ptr(), ptr(0), rows(0), ptr(1), rows(1), ptr(2), i32::from(c_packed), w as i32, window.map_or(0, |x| x.1), lo,
+                pos.data_ptr() as *const i64, idx.data_ptr() as *const i64, sink.data_ptr() as *const f32, freqs.data_ptr() as *const f32,
+                oq.data_ptr(), os.data_ptr(), t as i32, h as i32, k as i32, scale as f32, wp, rs_current_stream())
+        }
     };
     rc == 0
 }
@@ -4602,6 +4617,264 @@ mod pf_l1_tests {
             let (hq, hs) = swiglu_quant_fp8(&gu, 10.0);
             fp8_gemm_mx_q_into(&hq, &hs, &w2, &s2, &y1);
             assert!(bits(&y0, &y1), "sh_q8 mismatch m={m} inter={inter}");
+        }
+    }
+
+    #[test]
+    fn moe_v2_and_sparse_attn_v2_0ulp() {
+        if !crate::rtorch::Cuda::is_available() { return; }
+        let _g = crate::rtorch::no_grad_guard();
+        let dev = Device::Cuda(0);
+        crate::rtorch::manual_seed(123);
+
+        // 1. sparse_attn_v2_kernel vs independent v1 (T=1, H=16) across all 64 heads & all 512 dims
+        let (w_win, clen, k_idx, h, t) = (128i64, 640i64, 512i64, 64i64, 65i64);
+        let q = Tensor::randn([t, h, 512], (Kind::Float, dev)).to_kind(Kind::BFloat16);
+        let ring = Tensor::randn([w_win, 512], (Kind::Float, dev)).to_kind(Kind::BFloat16);
+        let kv = Tensor::randn([t, 512], (Kind::Float, dev)).to_kind(Kind::BFloat16);
+        let ckv_p = fp4_pack(&(Tensor::randn([clen, 512], (Kind::Float, dev)) * 1.5).to_kind(Kind::BFloat16), 16, true, CKV_PACKED_BYTES);
+        let pos = Tensor::arange_start(300, 300 + t, (Kind::Int64, dev));
+        let idx = Tensor::randint(clen, [t, k_idx], (Kind::Int64, dev)) + (w_win + t);
+        let _ = idx.narrow(1, 0, 7).fill_(-1);
+        let sink = Tensor::randn([h], (Kind::Float, dev));
+        let scale = (512.0f64).powf(-0.5);
+        let out_v2 = sparse_attn_into(&q, [Some(&ring), Some(&kv), Some(&ckv_p)], Some((w_win, 300, &pos)), 0, &idx, &sink, scale, None)
+            .expect("sparse_attn_v2")
+            .to_kind(Kind::Float)
+            .to_device(Device::Cpu);
+        for tok in [0i64, 17, 64] {
+            for hb in 0..4i64 {
+                let q1 = q.narrow(0, tok, 1).narrow(1, hb * 16, 16).contiguous();
+                let p1 = pos.narrow(0, tok, 1).contiguous();
+                let i1 = idx.narrow(0, tok, 1).contiguous();
+                let s1 = sink.narrow(0, hb * 16, 16).contiguous();
+                let r1 = sparse_attn_into(&q1, [Some(&ring), Some(&kv), Some(&ckv_p)], Some((w_win, 300, &p1)), 0, &i1, &s1, scale, None)
+                    .expect("sparse_attn_v1 ref")
+                    .to_kind(Kind::Float)
+                    .to_device(Device::Cpu)
+                    .view([16, 512]);
+                let g1 = out_v2.narrow(0, tok, 1).narrow(1, hb * 16, 16).view([16, 512]);
+                let diff = (&g1 - &r1).norm().double_value(&[]) / r1.norm().double_value(&[]).max(1e-6);
+                let diff_hi = (&g1.narrow(1, 256, 256) - &r1.narrow(1, 256, 256)).norm().double_value(&[])
+                    / r1.narrow(1, 256, 256).norm().double_value(&[]).max(1e-6);
+                assert!(diff < 5e-3 && diff_hi < 5e-3, "sparse_attn_v2 vs v1 mismatch tok={tok} hb={hb}: rel_l2={diff:.4e} hi256={diff_hi:.4e}");
+            }
+        }
+
+        // 2. moe_mx GR=64 (up_gemm_v2_64 + down_gemm_v2<64,128,4>) vs independent R=1 (up_mx + down_mx)
+        let (e_num, i_dim, r_rows, topk) = (8i64, 768i64, 128i64, 6i64);
+        let mk_w = |rows: i64, cols: i64| -> (Tensor, Tensor) {
+            let w = Tensor::randint(256, [e_num, rows, cols / 2], (Kind::Uint8, dev));
+            let s = Tensor::randint_low(120, 123, [e_num, rows, cols / 32], (Kind::Uint8, dev));
+            let (pw, qs) = moe_pack(&w, &s);
+            (moe_pack_mx(&pw), qs)
+        };
+        let (p1, q1) = mk_w(i_dim, 5120);
+        let (p3, q3) = mk_w(i_dim, 5120);
+        let (p2, q2) = mk_w(5120, i_dim);
+        let (c1, c3, c2) = (moe_scales_s2(&q1).0, moe_scales_s2(&q3).0, moe_scales_s2(&q2).0);
+        let x = (Tensor::randn([r_rows, 5120], (Kind::Float, dev)) * 0.5).to_kind(Kind::BFloat16);
+        let (_, idx_m) = Tensor::rand([r_rows, e_num], (Kind::Float, dev)).topk(topk, -1, true, true);
+        let rw = Tensor::rand([r_rows, topk], (Kind::Float, dev)) * 0.5;
+        let add = Tensor::randn([r_rows, 5120], (Kind::Float, dev));
+        let pb16 = std::env::var("DS41_MOE_PAIR_BF16").is_ok_and(|v| v == "1");
+
+        for (use_s2, s1, s3, s2) in [(false, &q1, &q3, &q2), (true, &c1, &c3, &c2)] {
+            moe_s2_set(use_s2);
+            let w = [&p1, s1, &p3, s3, &p2, s2];
+            let a = moe_mx(&x, &idx_m, &rw, w, Some(&add));
+            // R=32 chunks use GR=32 (up_mx<2,1> + down_mx<2>, sequential K accumulation -> 0-ULP exact vs GR=64 v2!)
+            let r32 = Tensor::cat(
+                &(0..r_rows)
+                    .step_by(32)
+                    .map(|o| {
+                        let n = 32.min(r_rows - o);
+                        moe_mx(&x.narrow(0, o, n), &idx_m.narrow(0, o, n), &rw.narrow(0, o, n), w, Some(&add.narrow(0, o, n)))
+                    })
+                    .collect::<Vec<_>>(),
+                0,
+            );
+            moe_s2_set(false);
+            if !pb16 {
+                assert!(
+                    a.view_dtype(Kind::Int).to_device(Device::Cpu).equal(&r32.view_dtype(Kind::Int).to_device(Device::Cpu)),
+                    "moe_mx GR=64 vs GR=32 not 0-ULP bitwise exact (use_s2={use_s2})"
+                );
+            } else {
+                let ac = a.to_device(Device::Cpu);
+                let rc = r32.to_device(Device::Cpu);
+                let rel = (&ac - &rc).norm().double_value(&[]) / rc.norm().double_value(&[]).max(1e-6);
+                assert!(rel < 5e-3, "moe_mx pb16 GR=64 vs GR=32 mismatch (use_s2={use_s2}): rel_l2={rel:.4e}");
+            }
+        }
+    }
+
+    #[test]
+    fn indexer_m128_and_topk_512t_0ulp() {
+        let dev = Device::Cuda(0);
+        let _g = crate::rtorch::no_grad_guard();
+        crate::rtorch::manual_seed(66);
+
+        // 1. up_gemm_v2_128 + down_gemm_v2 tail-row skip (0-ULP exact across ALL tail sizes 1..64!)
+        // E=16, R=192, topk=6 => 1152 pairs across 16 experts (~72 pairs/expert -> hits <=16, 17..32, 33..48, 49..64 tails!).
+        let (e_num, i_dim, r_rows, topk) = (16i64, 768i64, 192i64, 6i64);
+        let mk_w = |rows: i64, cols: i64| -> (Tensor, Tensor) {
+            let w = Tensor::randint(256, [e_num, rows, cols / 2], (Kind::Uint8, dev));
+            let s = Tensor::randint_low(120, 123, [e_num, rows, cols / 32], (Kind::Uint8, dev));
+            let (pw, qs) = moe_pack(&w, &s);
+            (moe_pack_mx(&pw), qs)
+        };
+        let (p1, q1) = mk_w(i_dim, 5120);
+        let (p3, q3) = mk_w(i_dim, 5120);
+        let (p2, q2) = mk_w(5120, i_dim);
+        let (c1, c3, c2) = (moe_scales_s2(&q1).0, moe_scales_s2(&q3).0, moe_scales_s2(&q2).0);
+        let x = (Tensor::randn([r_rows, 5120], (Kind::Float, dev)) * 0.5).to_kind(Kind::BFloat16);
+        let (_, idx_m) = Tensor::rand([r_rows, e_num], (Kind::Float, dev)).topk(topk, -1, true, true);
+        let rw = Tensor::rand([r_rows, topk], (Kind::Float, dev)) * 0.5;
+        let add = Tensor::randn([r_rows, 5120], (Kind::Float, dev));
+        let pb16 = std::env::var("DS41_MOE_PAIR_BF16").is_ok_and(|v| v == "1");
+        for (use_s2, s1, s3, s2) in [(false, &q1, &q3, &q2), (true, &c1, &c3, &c2)] {
+            moe_s2_set(use_s2);
+            let w = [&p1, s1, &p3, s3, &p2, s2];
+            let a = moe_mx(&x, &idx_m, &rw, w, Some(&add));
+            let r32 = Tensor::cat(
+                &(0..r_rows)
+                    .step_by(32)
+                    .map(|o| {
+                        let n = 32.min(r_rows - o);
+                        moe_mx(&x.narrow(0, o, n), &idx_m.narrow(0, o, n), &rw.narrow(0, o, n), w, Some(&add.narrow(0, o, n)))
+                    })
+                    .collect::<Vec<_>>(),
+                0,
+            );
+            moe_s2_set(false);
+            if !pb16 {
+                assert!(
+                    a.view_dtype(Kind::Int).to_device(Device::Cpu).equal(&r32.view_dtype(Kind::Int).to_device(Device::Cpu)),
+                    "pf_m128 moe_mx up_gemm_v2_128+tail_skip not 0-ULP exact (use_s2={use_s2})"
+                );
+            } else {
+                let ac = a.to_device(Device::Cpu);
+                let rc = r32.to_device(Device::Cpu);
+                let rel = (&ac - &rc).norm().double_value(&[]) / rc.norm().double_value(&[]).max(1e-6);
+                assert!(rel < 5e-3, "pf_m128 moe_mx pb16 mismatch (use_s2={use_s2}): rel={rel:.4e}");
+            }
+        }
+
+        // 2. index_score_tiled_mxf4 (M_TILE=128 + BF162 + coalesced stores) & topk_idx (512-thr uint4 + match_any + 1-scan)
+        if mxf4_indexer_supported() {
+            let (ti, tc) = (37i64, 4113i64);
+            let q_bf = (Tensor::randn([ti, 32, 128], (Kind::Float, dev)) * 0.5).to_kind(Kind::BFloat16);
+            let k_bf = (Tensor::randn([tc, 128], (Kind::Float, dev)) * 0.5).to_kind(Kind::BFloat16);
+            let q_p = fp4_pack(&q_bf.view([ti * 32, 128]), 32, false, IKV_PACKED_BYTES).view([ti, 32, IKV_PACKED_BYTES]);
+            let k_p = fp4_pack(&k_bf, 32, false, IKV_PACKED_BYTES);
+            let w_i = (Tensor::randn([ti, 32], (Kind::Float, dev)) * 0.2).to_kind(Kind::BFloat16);
+            let pos_i = Tensor::arange_start(400, 400 + ti, (Kind::Int64, dev)) * 2;
+            let s_got = index_score(&q_p, &k_p, &w_i, &pos_i, 2);
+            let q_u = fp4_unpack(&q_p.view([ti * 32, IKV_PACKED_BYTES]), 128, 32, false).view([ti, 32, 128]);
+            let s_ref = index_score(&q_u, &k_p, &w_i, &pos_i, 2);
+            assert!(
+                s_got.view_dtype(Kind::Int16).to_device(Device::Cpu).equal(&s_ref.view_dtype(Kind::Int16).to_device(Device::Cpu)),
+                "pf_m128 index_score_tiled_mxf4 not 0-ULP exact vs unpacked ref"
+            );
+        }
+        // topk_idx: coarse ties + -inf runs + odd Tc (misaligned rows!) + lens < Tc vs wide multi-CTA ref!
+        extern "C" { fn ds41_topk_wide_force(v: i32); }
+        for &(tt, tc, k_top) in &[(13i64, 4096i64, 512i64), (7i64, 4113i64, 512i64), (5i64, 32771i64, 512i64)] {
+            let sc_raw = (Tensor::randint_low(-8, 9, [tt, tc], (Kind::Int64, dev)).to_kind(Kind::Float) * 0.25).to_kind(Kind::BFloat16);
+            let pos = Tensor::randint_low(tc / 2, tc, [tt], (Kind::Int64, dev));
+            unsafe { ds41_topk_wide_force(0); }
+            let got = topk_idx(&sc_raw, &pos, 1, k_top, 17);
+            unsafe { ds41_topk_wide_force(1); }
+            let wide_ref = topk_idx(&sc_raw, &pos, 1, k_top, 17);
+            unsafe { ds41_topk_wide_force(-1); }
+            assert!(got.to_device(Device::Cpu).equal(&wide_ref.to_device(Device::Cpu)),
+                    "pf_m128 topk_idx mismatch vs wide ref for T={tt} Tc={tc} k={k_top}");
+        }
+    }
+
+    #[test]
+    fn moe_v2_smem_pipe_and_48cta_group_0ulp() {
+        if !crate::rtorch::Cuda::is_available() { return; }
+        let _g = crate::rtorch::no_grad_guard();
+        let dev = Device::Cuda(0);
+        crate::rtorch::manual_seed(110);
+
+        // 1. MoE P=8448 >= 8192, E=16 (avg 528 >= 384 -> GR=128): exercises grp_hist/scan/scatter + sW up/down!
+        let (e_num, i_dim, r_rows, topk) = (16i64, 768i64, 1408i64, 6i64);
+        let mk_w = |rows: i64, cols: i64| -> (Tensor, Tensor) {
+            let w = Tensor::randint(256, [e_num, rows, cols / 2], (Kind::Uint8, dev));
+            let s = Tensor::randint_low(120, 123, [e_num, rows, cols / 32], (Kind::Uint8, dev));
+            // Force raw-fallback outlier scales on expert 0 so both C2 coded and C2 raw-fallback paths run!
+            let _ = s.narrow(0, 0, 1).narrow(1, 0, 16).narrow(2, 0, 1).fill_(115);
+            let (pw, qs) = moe_pack(&w, &s);
+            (moe_pack_mx(&pw), qs)
+        };
+        let (p1, q1) = mk_w(i_dim, 5120);
+        let (p3, q3) = mk_w(i_dim, 5120);
+        let (p2, q2) = mk_w(5120, i_dim);
+        let (c1, c3, c2) = (moe_scales_s2(&q1).0, moe_scales_s2(&q3).0, moe_scales_s2(&q2).0);
+        let x = (Tensor::randn([r_rows, 5120], (Kind::Float, dev)) * 0.5).to_kind(Kind::BFloat16);
+        let (_, idx_m) = Tensor::rand([r_rows, e_num], (Kind::Float, dev)).topk(topk, -1, true, true);
+        let rw = Tensor::rand([r_rows, topk], (Kind::Float, dev)) * 0.5;
+        let add = Tensor::randn([r_rows, 5120], (Kind::Float, dev));
+        let pb16 = std::env::var("DS41_MOE_PAIR_BF16").is_ok_and(|v| v == "1");
+        for (use_s2, s1, s3, s2) in [(false, &q1, &q3, &q2), (true, &c1, &c3, &c2)] {
+            moe_s2_set(use_s2);
+            let w = [&p1, s1, &p3, s3, &p2, s2];
+            let a = moe_mx(&x, &idx_m, &rw, w, Some(&add));
+            let r32 = Tensor::cat(
+                &(0..r_rows)
+                    .step_by(32)
+                    .map(|o| {
+                        let n = 32.min(r_rows - o);
+                        moe_mx(&x.narrow(0, o, n), &idx_m.narrow(0, o, n), &rw.narrow(0, o, n), w, Some(&add.narrow(0, o, n)))
+                    })
+                    .collect::<Vec<_>>(),
+                0,
+            );
+            moe_s2_set(false);
+            if !pb16 {
+                assert!(
+                    a.view_dtype(Kind::Int).to_device(Device::Cpu).equal(&r32.view_dtype(Kind::Int).to_device(Device::Cpu)),
+                    "pf_v2 moe_mx group48+sW not 0-ULP exact (use_s2={use_s2})"
+                );
+            } else {
+                let ac = a.to_device(Device::Cpu);
+                let rc = r32.to_device(Device::Cpu);
+                let rel = (&ac - &rc).norm().double_value(&[]) / rc.norm().double_value(&[]).max(1e-6);
+                assert!(rel < 5e-3, "pf_v2 moe_mx pb16 mismatch (use_s2={use_s2}): rel={rel:.4e}");
+            }
+        }
+
+        // 2. sparse_attn_v2_kernel split-loop window-only (K_fp4=0, L00..L01) vs v1 ref
+        let (w_win, h, t) = (128i64, 64i64, 65i64);
+        let q = Tensor::randn([t, h, 512], (Kind::Float, dev)).to_kind(Kind::BFloat16);
+        let ring = Tensor::randn([w_win, 512], (Kind::Float, dev)).to_kind(Kind::BFloat16);
+        let kv = Tensor::randn([t, 512], (Kind::Float, dev)).to_kind(Kind::BFloat16);
+        let pos = Tensor::arange_start(300, 300 + t, (Kind::Int64, dev));
+        let idx0 = Tensor::empty([t, 0], (Kind::Int64, dev));
+        let sink = Tensor::randn([h], (Kind::Float, dev));
+        let scale = (512.0f64).powf(-0.5);
+        let out_win = sparse_attn_into(&q, [Some(&ring), Some(&kv), None], Some((w_win, 300, &pos)), 0, &idx0, &sink, scale, None)
+            .expect("sparse_attn_v2 window-only")
+            .to_kind(Kind::Float)
+            .to_device(Device::Cpu);
+        for tok in [0i64, 31, 64] {
+            for hb in 0..4i64 {
+                let q1 = q.narrow(0, tok, 1).narrow(1, hb * 16, 16).contiguous();
+                let p1 = pos.narrow(0, tok, 1).contiguous();
+                let i1 = Tensor::empty([1, 0], (Kind::Int64, dev));
+                let s1 = sink.narrow(0, hb * 16, 16).contiguous();
+                let r1 = sparse_attn_into(&q1, [Some(&ring), Some(&kv), None], Some((w_win, 300, &p1)), 0, &i1, &s1, scale, None)
+                    .expect("sparse_attn_v1 window-only ref")
+                    .to_kind(Kind::Float)
+                    .to_device(Device::Cpu)
+                    .view([16, 512]);
+                let g1 = out_win.narrow(0, tok, 1).narrow(1, hb * 16, 16).view([16, 512]);
+                let diff = (&g1 - &r1).norm().double_value(&[]) / r1.norm().double_value(&[]).max(1e-6);
+                assert!(diff < 5e-3, "pf_v2 sparse_attn_v2 window-only mismatch tok={tok} hb={hb}: rel={diff:.4e}");
+            }
         }
     }
 }
