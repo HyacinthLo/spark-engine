@@ -6176,7 +6176,12 @@ impl Model {
             static B16: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
             let use_b16 = *B16.get_or_init(|| std::env::var("DS41_MOE_AR_B16").map_or(true, |v| v != "0"));
             if use_b16 && !DEFER_AR.with(|d| d.get()) && t <= 64 {
-                let yb = prof("moe.experts", || super::kern::moe_mx_par_q_b16(xq, xs, route, w, shared_fused));
+                let can_fused_route = t <= 32 && t * m.topk <= 192 && m.bias.size()[0] <= 384 && m.topk <= 8 && vl_rows(0, t, true).is_none();
+                let yb = prof("moe.experts", || if can_fused_route {
+                    super::kern::moe_mx_par_q_b16_fused_route(xq, xs, || self.moe_route_logits(m, x), &m.bias, m.topk, c.route_scale, w, shared_fused)
+                } else {
+                    super::kern::moe_mx_par_q_b16(xq, xs, route, w, shared_fused)
+                });
                 if self.sp.world <= 1 { return yb; }
                 if let Some(out) = ar_b16_wire(&yb) { return out; }
                 return ar_bf16(yb.to_kind(Kind::Float).contiguous());

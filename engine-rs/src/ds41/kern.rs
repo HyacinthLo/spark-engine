@@ -9,6 +9,7 @@ extern "C" {
     fn ds41_fp8_gemv_ex(x: *const std::ffi::c_void, w: *const std::ffi::c_void, ws: *const std::ffi::c_void, y: *mut f32, m: i32, n: i32, k: i32, xs: i32, rpg: i32, st: *mut std::ffi::c_void) -> i32;
     fn ds41_fp8_gemv_bx(x: *const std::ffi::c_void, w: *const std::ffi::c_void, ws: *const std::ffi::c_void, y: *mut f32, m: i32, n: i32, k: i32, xs: i32, rpg: i32, st: *mut std::ffi::c_void) -> i32;
     fn ds41_fp8_gemv_mx_grouped_q8(aq: *const std::ffi::c_void, as_: *const std::ffi::c_void, w: *const std::ffi::c_void, ws: *const std::ffi::c_void, yq: *mut std::ffi::c_void, ys: *mut std::ffi::c_void, m: i32, n: i32, k: i32, xs: i32, rpg: i32, st: *mut std::ffi::c_void) -> i32;
+    fn ds41_fp8_gemv_mx_grouped_q8_s8(aq: *const std::ffi::c_void, as_: *const std::ffi::c_void, w: *const std::ffi::c_void, ws: *const std::ffi::c_void, yq: *mut std::ffi::c_void, ys: *mut std::ffi::c_void, m: i32, n: i32, k: i32, xs: i32, rpg: i32, st: *mut std::ffi::c_void) -> i32;
     fn ds41_fp8_gemv_mx_grouped_f32(aq: *const std::ffi::c_void, as_: *const std::ffi::c_void, w: *const std::ffi::c_void, ws: *const std::ffi::c_void, y: *mut f32, m: i32, n: i32, k: i32, xs: i32, rpg: i32, st: *mut std::ffi::c_void) -> i32;
     fn ds41_route(logits: *const f32, bias: *const f32, idx: *mut i64, w: *mut f32, t: i32, e: i32, k: i32, scale: f32, st: *mut std::ffi::c_void) -> i32;
     fn ds41_engram_gate(h: *const std::ffi::c_void, kv: *const std::ffi::c_void, qk: *const f32, qk_stride: i32, out: *mut std::ffi::c_void,
@@ -65,6 +66,8 @@ extern "C" {
                            slot_of_e: *const i32, i: i32, add: *const f32, y: *mut f32, ws: *mut std::ffi::c_void,
                            topk: i32, e: i32, skip: i32, st: *mut std::ffi::c_void) -> i32;
     #[allow(clippy::too_many_arguments)]
+    fn ds41_moe_mx_route_group(logits: *const f32, bias: *const f32, idx_out: *mut i64, wts_out: *mut f32,
+                               r: i32, e: i32, topk: i32, scale: f32, i: i32, ws: *mut std::ffi::c_void, st: *mut std::ffi::c_void) -> i32;
     fn ds41_moe_mx_ex(xq: *const std::ffi::c_void, xs: *const std::ffi::c_void, r: i32, idx: *const i64, rw: *const f32, w1: *const std::ffi::c_void,
                       s1: *const std::ffi::c_void, w3: *const std::ffi::c_void, s3: *const std::ffi::c_void, w2: *const std::ffi::c_void,
                       s2: *const std::ffi::c_void, i: i32, add: *const f32, y: *mut f32, ws: *mut std::ffi::c_void, topk: i32, e: i32, skip: i32,
@@ -654,6 +657,18 @@ pub fn fp8_gemv_mx_grouped_from_q8(aq: &Tensor, as_: &Tensor, w: &Tensor, ws: &T
     let (n, k) = (w.size()[0], w.size()[1]);
     if m < 1 || m > 64 || (k & 63) != 0 || (n & 7) != 0 || rpg <= 0 || (rpg & 7) != 0 || (xs & 31) != 0 || xs != (n / rpg) * k {
         return None;
+    }
+    if m <= 16 && k >= 1024 && (k & 127) == 0 && (n & 31) == 0 && (rpg & 31) == 0 {
+        let yq = Tensor::empty([m, n], (Kind::Uint8, aq.device()));
+        let ys = Tensor::empty([m, n / 32], (Kind::Uint8, aq.device()));
+        let rc = unsafe {
+            ds41_fp8_gemv_mx_grouped_q8_s8(
+                aq.data_ptr(), as_.data_ptr(), w.data_ptr(), ws.data_ptr(),
+                yq.data_ptr(), ys.data_ptr(),
+                m as i32, n as i32, k as i32, xs as i32, rpg as i32, rs_current_stream(),
+            )
+        };
+        if rc == 0 { return Some((yq, ys)); }
     }
     let y = Tensor::empty([m, n], (Kind::Float, aq.device()));
     let mut r = 0;
@@ -2630,18 +2645,17 @@ where R: FnOnce() -> (Tensor, Tensor), S: FnOnce() -> Tensor {
 /// `moe_mx_par_q` emitting BF16 directly from `combine_kernel_b16` so decode/verify MoE uses BF16-on-wire `ar_b16_wire` (2x less RDMA traffic).
 pub fn moe_mx_par_q_b16<R, S>(xq: &Tensor, xs: &Tensor, route: R, w: [&Tensor; 6], shared: S) -> Tensor
 where R: FnOnce() -> (Tensor, Tensor), S: FnOnce() -> Tensor {
-    extern "C" { fn rs_stream_fork(n: i32) -> i32; fn rs_stream_set(i: i32) -> i32; fn rs_stream_join(n: i32) -> i32; }
+    let (xq, xs) = (xq.contiguous(), xs.contiguous());
+    let r = xq.size()[0];
+    let (e, i) = (w[0].size()[0], w[0].size()[1]);
     assert_eq!(unsafe { rs_stream_fork(1) }, 0, "rs_stream_fork");
-    assert_eq!(unsafe { rs_stream_set(0) }, 0, "rs_stream_set");
+    assert_eq!(unsafe { rs_stream_set(0) }, 0, "rs_stream_set(0)");
     SIDE_HOLD.with(|h| *h.borrow_mut() = Some(Vec::new()));
     let ys = shared().to_kind(Kind::Float).contiguous();
     let hold = SIDE_HOLD.with(|h| h.borrow_mut().take());
-    assert_eq!(unsafe { rs_stream_set(-1) }, 0, "rs_stream_set");
+    assert_eq!(unsafe { rs_stream_set(-1) }, 0, "rs_stream_set(-1)");
     let (idx, rw) = route();
-    let r = xq.size()[0];
-    let (topk, e) = (idx.size()[1], w[0].size()[0]);
-    let i = w[0].size()[1];
-    let (xq, xs) = (xq.contiguous(), xs.contiguous());
+    let topk = idx.size()[1];
     let idx = idx.to_kind(Kind::Int64).contiguous();
     let rw = rw.to_kind(Kind::Float).contiguous();
     let y = Tensor::empty([r, 5120], (Kind::BFloat16, xq.device()));
@@ -2652,6 +2666,58 @@ where R: FnOnce() -> (Tensor, Tensor), S: FnOnce() -> Tensor {
                        ws.data_ptr(), topk as i32, e as i32, 1, rs_current_stream())
     };
     assert_eq!(rc, 0, "ds41_moe_mx_ex");
+    assert_eq!(unsafe { rs_stream_join(1) }, 0, "rs_stream_join");
+    drop(hold);
+    assert_eq!(unsafe { ds41_moe_mx_combine_b16(ws.data_ptr(), r as i32, i as i32, topk as i32, e as i32, ys.data_ptr() as *const f32, y.data_ptr(), rs_current_stream()) }, 0, "ds41_moe_mx_combine_b16");
+    extern "C" { fn rs_tensor_record_stream(t: *const std::ffi::c_void) -> i32; }
+    assert_eq!(unsafe { rs_tensor_record_stream(ys.as_ptr().cast()) }, 0, "rs_tensor_record_stream");
+    y
+}
+/// `moe_mx_par_q_b16` with fused 1-CTA `route_group_small_kernel` (0-ULP exact to `route_small` + `group_small`,
+/// eliminates 43 kernel launches/rd and `top_i` DRAM round-trip while preserving LPT `shared` on hi_p stream 0).
+#[allow(clippy::too_many_arguments)]
+pub fn moe_mx_par_q_b16_fused_route<L, S>(
+    xq: &Tensor, xs: &Tensor, gate_logits: L, bias: &Tensor, topk: i64, scale: f64, w: [&Tensor; 6], shared: S,
+) -> Tensor
+where L: FnOnce() -> Tensor, S: FnOnce() -> Tensor {
+    let (xq, xs) = (xq.contiguous(), xs.contiguous());
+    let r = xq.size()[0];
+    let (e, i) = (w[0].size()[0], w[0].size()[1]);
+    assert_eq!(unsafe { rs_stream_fork(1) }, 0, "rs_stream_fork");
+    assert_eq!(unsafe { rs_stream_set(0) }, 0, "rs_stream_set(0)");
+    SIDE_HOLD.with(|h| *h.borrow_mut() = Some(Vec::new()));
+    let ys = shared().to_kind(Kind::Float).contiguous();
+    let hold = SIDE_HOLD.with(|h| h.borrow_mut().take());
+    assert_eq!(unsafe { rs_stream_set(-1) }, 0, "rs_stream_set(-1)");
+    let logits = gate_logits().to_kind(Kind::Float).contiguous();
+    let bias = bias.to_kind(Kind::Float).contiguous();
+    let rw = Tensor::empty([r, topk], (Kind::Float, xq.device()));
+    let ws = Tensor::empty([unsafe { ds41_moe_mx_ws_bytes(r as i32, i as i32, topk as i32, e as i32) } as i64], (Kind::Uint8, xq.device()));
+    let rgrc = unsafe {
+        ds41_moe_mx_route_group(
+            logits.data_ptr() as *const f32, bias.data_ptr() as *const f32, std::ptr::null_mut(), rw.data_ptr() as *mut f32,
+            r as i32, e as i32, topk as i32, scale as f32, i as i32, ws.data_ptr(), rs_current_stream(),
+        )
+    };
+    let y = Tensor::empty([r, 5120], (Kind::BFloat16, xq.device()));
+    if rgrc == 0 {
+        let rc = unsafe {
+            ds41_moe_mx_ex(xq.data_ptr(), xs.data_ptr(), r as i32, std::ptr::null(), rw.data_ptr() as *const f32, w[0].data_ptr(), w[1].data_ptr(),
+                           w[2].data_ptr(), w[3].data_ptr(), w[4].data_ptr(), w[5].data_ptr(), i as i32, std::ptr::null(), std::ptr::null_mut(),
+                           ws.data_ptr(), topk as i32, e as i32, 3, rs_current_stream())
+        };
+        assert_eq!(rc, 0, "ds41_moe_mx_ex(fused_route)");
+    } else {
+        let (idx, rw2) = route(&logits, &bias, topk, scale);
+        let idx = idx.to_kind(Kind::Int64).contiguous();
+        let rw2 = rw2.to_kind(Kind::Float).contiguous();
+        let rc = unsafe {
+            ds41_moe_mx_ex(xq.data_ptr(), xs.data_ptr(), r as i32, idx.data_ptr() as *const i64, rw2.data_ptr() as *const f32, w[0].data_ptr(), w[1].data_ptr(),
+                           w[2].data_ptr(), w[3].data_ptr(), w[4].data_ptr(), w[5].data_ptr(), i as i32, std::ptr::null(), std::ptr::null_mut(),
+                           ws.data_ptr(), topk as i32, e as i32, 1, rs_current_stream())
+        };
+        assert_eq!(rc, 0, "ds41_moe_mx_ex(fallback)");
+    }
     assert_eq!(unsafe { rs_stream_join(1) }, 0, "rs_stream_join");
     drop(hold);
     assert_eq!(unsafe { ds41_moe_mx_combine_b16(ws.data_ptr(), r as i32, i as i32, topk as i32, e as i32, ys.data_ptr() as *const f32, y.data_ptr(), rs_current_stream()) }, 0, "ds41_moe_mx_combine_b16");
@@ -4602,6 +4668,80 @@ mod pf_l1_tests {
             let (hq, hs) = swiglu_quant_fp8(&gu, 10.0);
             fp8_gemm_mx_q_into(&hq, &hs, &w2, &s2, &y1);
             assert!(bits(&y0, &y1), "sh_q8 mismatch m={m} inter={inter}");
+        }
+    }
+
+    #[test]
+    fn decode_moe_woa_hcjob_route_0ulp() {
+        let dev = Device::Cuda(0);
+        // 1. Shared-fn HcJob (80-CTA for 2<=T<=8, 160-CTA for T>=9, 40-CTA for T=1) vs standalone hc_mix 0-ULP
+        let d = 5120i64;
+        let fn_w = Tensor::randn([24, 4 * d], (Kind::Float, dev)) * 0.05;
+        let scale = Tensor::from_slice(&[0.5f32, 0.7, 0.9]).to_device(dev);
+        let base = Tensor::randn([24], (Kind::Float, dev)) * 0.1;
+        let (w, _) = act_quant_fp8(&(Tensor::randn([256, 512], (Kind::Float, dev)) * 0.5).to_kind(Kind::BFloat16));
+        let ws = (Tensor::randint(10, [8, 16], (Kind::Int64, dev)) + 120).to_kind(Kind::Uint8);
+        for t in [1i64, 4, 6, 8, 9, 11, 16] {
+            let h = (Tensor::randn([t, 4, d], (Kind::Float, dev)) * 0.5).to_kind(Kind::BFloat16);
+            let x = (Tensor::randn([t, 512], (Kind::Float, dev)) * 0.5).to_kind(Kind::BFloat16);
+            let (xq, xs) = act_quant_fp8(&x);
+            let (pre_r, post_r, comb_r) = hc_mix(&h, &fn_w, &scale, &base, 1e-6, 1e-4, 20);
+            let (pre_j, post_j, comb_j) = hc_mix_jobs(&h, &fn_w, &scale, &base, 1e-6, 1e-4, 20).expect("hc_mix_jobs");
+            let _y1 = fp8_gemv_mx_q(&xq, &xs, &w, &ws, false);
+            let _y2 = fp8_gemv_mx_q(&xq, &xs, &w, &ws, false);
+            assert!(hc_jobs_done(), "HcJob queue not drained for t={t}");
+            assert!(pre_j.to_device(Device::Cpu).equal(&pre_r.to_device(Device::Cpu)), "HcJob pre 0-ULP mismatch t={t}");
+            assert!(post_j.to_device(Device::Cpu).equal(&post_r.to_device(Device::Cpu)), "HcJob post 0-ULP mismatch t={t}");
+            assert!(comb_j.to_device(Device::Cpu).equal(&comb_r.to_device(Device::Cpu)), "HcJob comb 0-ULP mismatch t={t}");
+        }
+        // 2. Fused S=8 32-col wo_a (fp8_gemv_mx_grouped_from_q8) vs fp8_gemv_mx_grouped_f32 + f32_to_act_quant_fp8 0-ULP
+        let (n, k, g, rpg) = (3072i64, 4096i64, 3i64, 1024i64);
+        let xs_dim = g * k;
+        let (ww, _) = act_quant_fp8(&(Tensor::randn([n, k], (Kind::Float, dev)) * 0.5).to_kind(Kind::BFloat16));
+        let wws = (Tensor::randint(8, [n / 32, k / 32], (Kind::Int64, dev)) + 120).to_kind(Kind::Uint8);
+        for m in [1i64, 4, 6, 11, 16] {
+            let (aq, as_) = act_quant_fp8(&(Tensor::randn([m, xs_dim], (Kind::Float, dev)) * 0.5).to_kind(Kind::BFloat16));
+            let (yq_got, ys_got) = fp8_gemv_mx_grouped_from_q8(&aq, &as_, &ww, &wws, rpg).expect("wo_a q8_s8");
+            let yf = Tensor::empty([m, n], (Kind::Float, dev));
+            let rc = unsafe {
+                ds41_fp8_gemv_mx_grouped_f32(
+                    aq.data_ptr(), as_.data_ptr(), ww.data_ptr(), wws.data_ptr(),
+                    yf.data_ptr() as *mut f32, m as i32, n as i32, k as i32, xs_dim as i32, rpg as i32, rs_current_stream(),
+                )
+            };
+            assert_eq!(rc, 0);
+            let (yq_ref, ys_ref) = f32_to_act_quant_fp8(&yf).expect("f32_to_aq");
+            assert!(yq_got.to_device(Device::Cpu).equal(&yq_ref.to_device(Device::Cpu)), "wo_a q8_s8 yq 0-ULP mismatch m={m}");
+            assert!(ys_got.to_device(Device::Cpu).equal(&ys_ref.to_device(Device::Cpu)), "wo_a q8_s8 ys 0-ULP mismatch m={m}");
+        }
+        // 3. Fused 1-CTA route_group_small_kernel (<256,8> and <512,12>) + up_mx_2x8/down_mx_8w 0-ULP parity
+        for (e_n, rows_list) in [(256i64, &[1i64, 4, 6, 11, 13, 16][..]), (384i64, &[1i64, 4, 6, 11, 13, 16, 24][..])] {
+            let (i_n, topk_n) = (128i64, 6i64);
+            let bias = Tensor::randn([e_n], (Kind::Float, dev)) * 0.2;
+            let mk_w = |rows: i64, cols: i64| -> (Tensor, Tensor) {
+                let w = Tensor::randint(256, [e_n, rows, cols / 2], (Kind::Uint8, dev));
+                let s = Tensor::randint_low(120, 123, [e_n, rows, cols / 32], (Kind::Uint8, dev));
+                let (pw, qs) = moe_pack(&w, &s);
+                (moe_pack_mx(&pw), qs)
+            };
+            let (w1, q1) = mk_w(i_n, 5120);
+            let (w3, q3) = mk_w(i_n, 5120);
+            let (w2, q2) = mk_w(5120, i_n);
+            let (c1, c3, c2) = (moe_scales_s2(&q1).0, moe_scales_s2(&q3).0, moe_scales_s2(&q2).0);
+            moe_s2_set(true);
+            let wpack = [&w1, &c1, &w3, &c3, &w2, &c2];
+            for &r in rows_list {
+                let x = (Tensor::randn([r, 5120], (Kind::Float, dev)) * 0.5).to_kind(Kind::BFloat16).contiguous();
+                let (xq, xs) = act_quant_fp8(&x);
+                let logits = (Tensor::randn([r, e_n], (Kind::Float, dev)) * 1.5).contiguous();
+                let ys = (Tensor::randn([r, 5120], (Kind::Float, dev)) * 0.1).contiguous();
+                let y_ref = moe_mx_par_q_b16(&xq, &xs, || route(&logits, &bias, topk_n, 2.5), wpack, || ys.shallow_clone());
+                let y_fused = moe_mx_par_q_b16_fused_route(&xq, &xs, || logits.shallow_clone(), &bias, topk_n, 2.5, wpack, || ys.shallow_clone());
+                assert!(y_fused.view_dtype(Kind::Int16).to_device(Device::Cpu)
+                        .equal(&y_ref.view_dtype(Kind::Int16).to_device(Device::Cpu)),
+                        "route_group_small_kernel 0-ULP mismatch at E={e_n} R={r}!");
+            }
+            moe_s2_set(false);
         }
     }
 }
